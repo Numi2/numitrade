@@ -1,0 +1,38 @@
+[package]
+name = "gateway"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { version = "0.7", features = ["ws", "macros", "json"] }
+bytes = { workspace = true }
+futures = "0.3"
+matcher = { path = "../matcher" }
+marketdata = { path = "../marketdata" }
+once_cell = "1"
+prometheus = "0.13"
+order = { path = "../order" }
+persistence = { path = "../persistence" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { version = "1" }
+shared_book = { path = "../shared_book" }
+shared = { path = "../shared" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio-stream = "0.1"
+tokio-tungstenite = "0.21"
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+backtest = { path = "../backtest" }
+uuid = { workspace = true }
+parking_lot = "0.12"
+base64 = "0.21"
+chrono = { workspace = true }
+sled = "0.34"
+async-trait = "0.1"
+dashmap = "5"
+
+[dev-dependencies]
+tower = "0.5"

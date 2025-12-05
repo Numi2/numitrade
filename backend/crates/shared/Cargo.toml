@@ -1,0 +1,19 @@
+[package]
+name = "shared"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
+tokio-util = { workspace = true, features = ["time"] }
+uuid = { workspace = true }
+futures = "0.3"
+
+[features]
+default = []

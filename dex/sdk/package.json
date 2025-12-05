@@ -1,0 +1,21 @@
+{
+  "name": "@numitrade/options-sdk",
+  "version": "0.1.0",
+  "description": "TypeScript helpers for Numitrade synthetic options desk (optionId encoding/decoding, registry discovery).",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "ethers": "^6.12.0"
+  },
+  "devDependencies": {
+    "ts-node": "^10.9.2",
+    "typescript": "^5.3.3"
+  }
+}
+

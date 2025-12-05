@@ -1,0 +1,155 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rs/toolchain@v1
+        with:
+          toolchain: stable
+          profile: minimal
+          components: clippy
+      - name: Cargo test
+        run: cargo test --workspace --locked
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install deps
+        run: npm install
+        working-directory: frontend
+      - name: Playwright browsers
+        run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - name: Frontend E2E (mocked)
+        run: npm run test:e2e
+        working-directory: frontend
+
+  real-smoke:
+    runs-on: ubuntu-latest
+    if: ${{ secrets.REAL_API_BASE != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install deps
+        run: npm install
+        working-directory: frontend
+      - name: Playwright browsers
+        run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - name: Real backend smoke
+        env:
+          REAL_API_BASE: ${{ secrets.REAL_API_BASE }}
+          REAL_WS_BASE: ${{ secrets.REAL_WS_BASE }}
+          REAL_MARKET_ID: ${{ secrets.REAL_MARKET_ID }}
+          REAL_API_KEY: ${{ secrets.REAL_API_KEY }}
+          REAL_API_SECRET: ${{ secrets.REAL_API_SECRET }}
+          REAL_ORDER_SIZE: ${{ secrets.REAL_ORDER_SIZE }}
+          REAL_ORDER_PRICE: ${{ secrets.REAL_ORDER_PRICE }}
+        run: npm run test:smoke:real
+        working-directory: frontend
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * *"
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rs/toolchain@v1
+        with:
+          toolchain: stable
+          override: true
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            backend/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('backend/Cargo.lock') }}
+      - name: Format
+        working-directory: backend
+        run: cargo fmt -- --check
+      - name: Clippy
+        working-directory: backend
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Tests
+        working-directory: backend
+        run: cargo test --workspace
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install
+        working-directory: frontend
+        run: npm ci
+      - name: Mocked E2E
+        working-directory: frontend
+        run: |
+          npx playwright install --with-deps
+          npm run test:e2e
+
+  load-smoke:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rs/toolchain@v1
+        with:
+          toolchain: stable
+          override: true
+      - name: Load smoke
+        working-directory: backend
+        run: cargo run -p loadtest -- --orders-per-sec 50 --accounts 8 --duration 10
+
+  real-smoke:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL }}
+      SMOKE_API_KEY: ${{ secrets.SMOKE_API_KEY }}
+      PLAYWRIGHT_WS_ENDPOINT: ${{ secrets.PLAYWRIGHT_WS_ENDPOINT }}
+      PLAYWRIGHT_AUTH_TOKEN: ${{ secrets.PLAYWRIGHT_AUTH_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install
+        working-directory: frontend
+        run: npm ci
+      - name: Real backend smoke
+        working-directory: frontend
+        run: |
+          npx playwright install --with-deps
+          npm run test:smoke:real

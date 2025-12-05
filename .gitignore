@@ -1,0 +1,57 @@
+## OS / editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+## Environment and secrets
+.env
+.env.*.local
+.env.local
+.env.test
+
+## Logs and temp
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+lerna-debug.log*
+*.tmp
+*.temp
+
+## Node / frontend build outputs
+node_modules/
+dist/
+dist-ssr/
+build/
+.next/
+.nuxt/
+.cache/
+.turbo/
+.vite/
+.parcel-cache/
+.pnp.*
+coverage/
+coverage-final.json
+*.tsbuildinfo
+
+## Playwright / Vitest artifacts
+playwright-report/
+test-results/
+
+## Rust / Cargo
+target/
+**/target/
+*.rs.bk
+
+## Backend runtime data
+backend/data/
+
+## Foundry / Solidity
+broadcast/
+cache/
+out/
+reports/

@@ -1,0 +1,23 @@
+[package]
+name = "shared_book"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+bytes = { workspace = true }
+crc32fast = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+
+[features]
+default = []
+wasm = ["wasm-bindgen"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies.wasm-bindgen]
+version = "0.2"
+optional = true
