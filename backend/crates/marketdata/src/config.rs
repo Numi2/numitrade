@@ -15,7 +15,11 @@ pub struct MassiveConfig {
 
 impl MassiveConfig {
     pub fn from_env() -> Result<Self> {
-        let api_key = env::var("MASSIVE_API_KEY").context("MASSIVE_API_KEY missing")?;
+        // Allow either the canonical key or the `.env.local` variable name
+        let api_key = env::var("MASSIVE_API_KEY")
+            .or_else(|_| env::var("MASSIVE_API_PY"))
+            .or_else(|_| env::var("massive_api_py"))
+            .context("MASSIVE_API_KEY missing (try MASSIVE_API_KEY or MASSIVE_API_PY/massive_api_py)")?;
         let rest_base_url =
             env::var("MASSIVE_API_BASE_URL").context("MASSIVE_API_BASE_URL missing")?;
         let ws_base_url = env::var("MASSIVE_WS_BASE_URL").context("MASSIVE_WS_BASE_URL missing")?;

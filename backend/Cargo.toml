@@ -11,6 +11,7 @@ members = [
   "crates/exchange",
   "crates/loadtest",
   "crates/backtest",
+  "crates/synthetic",
 ]
 resolver = "2"
 

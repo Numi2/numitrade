@@ -77,8 +77,6 @@ pub struct WasmStrategy {
     instance: Instance,
     memory: wasmtime::Memory,
     on_bar: Option<wasmtime::TypedFunc<(i32, i32), i32>>,
-    limits: StrategyLimits,
-    fuel_left: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -108,9 +106,8 @@ impl WasmStrategy {
             .inherit_stdout()
             .inherit_stderr()
             .build();
-        let limits_clone = limits.clone();
         let store_limits = StoreLimitsBuilder::new()
-            .memory_size(limits_clone.max_memory)
+            .memory_size(limits.max_memory)
             .instances(10)
             .tables(10)
             .build();
@@ -129,14 +126,11 @@ impl WasmStrategy {
         let on_bar = instance
             .get_typed_func::<(i32, i32), i32>(&mut store, "on_bar")
             .ok();
-        let fuel_left = limits.max_fuel;
         Ok(Self {
             store,
             instance,
             memory,
             on_bar,
-            limits,
-            fuel_left,
         })
     }
 
@@ -145,7 +139,7 @@ impl WasmStrategy {
         ctx: &StrategyContextView,
         bar: &marketdata::BarRecord,
     ) -> Result<Vec<OrderRequest>> {
-        let Some(on_bar) = self.on_bar.clone() else {
+        let Some(on_bar) = self.on_bar else {
             return Ok(Vec::new());
         };
         let payload = serde_json::to_vec(&(ctx, bar))?;

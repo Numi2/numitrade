@@ -10,7 +10,7 @@ use prometheus::{
     register_histogram, register_int_counter, Encoder, Histogram as PromHistogram, IntCounter,
     TextEncoder,
 };
-use rand::Rng;
+use rand::{rngs::StdRng, Rng, SeedableRng};
 use shared::{MarketEvent, Side};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 use tokio::sync::Mutex;
 use tokio::time::{sleep, Instant};
 use tracing::{error, info};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{fmt, EnvFilter};
 
 #[derive(Parser, Debug)]
 #[command(name = "numitrade-loadtest")]
@@ -95,9 +95,9 @@ static ORDER_LATENCY: once_cell::sync::Lazy<PromHistogram> = once_cell::sync::La
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .json()
+    fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
+        .compact()
         .init();
 
     let opts = Opts::parse();
@@ -154,7 +154,7 @@ async fn run_load(
         let hist = lat_hist.clone();
         inflight.push(tokio::spawn(async move {
             let mark = oracle.latest().unwrap_or(100_000_000);
-            let mut rng = rand::thread_rng();
+            let mut rng = StdRng::from_entropy();
             let side = if rng.gen_bool(0.5) {
                 Side::Bid
             } else {

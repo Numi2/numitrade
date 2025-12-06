@@ -194,3 +194,9 @@ impl DelayWheel {
         let _ = self.queue.next().await;
     }
 }
+
+impl Default for DelayWheel {
+    fn default() -> Self {
+        Self::new()
+    }
+}

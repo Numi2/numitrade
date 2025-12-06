@@ -11,11 +11,7 @@ use prometheus::{register_int_counter_vec, IntCounterVec};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex, RwLock};
-use tokio_tungstenite::{
-    connect_async, MaybeTlsStream,
-    tungstenite::Message,
-    WebSocketStream,
-};
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tracing::{debug, info, warn};
 use url::Url;
 
@@ -293,13 +289,11 @@ impl MassiveWsClient {
             .await
     }
 
-    async fn dispatch_command(
-        &self,
-        write: &mut WsWrite,
-        cmd: &WsCommand,
-    ) -> Result<(), WsError> {
+    async fn dispatch_command(&self, write: &mut WsWrite, cmd: &WsCommand) -> Result<(), WsError> {
         match cmd {
-            WsCommand::Subscribe(channels) => self.send_subscription(write, "subscribe", channels).await,
+            WsCommand::Subscribe(channels) => {
+                self.send_subscription(write, "subscribe", channels).await
+            }
             WsCommand::Unsubscribe(channels) => {
                 // Massive may ignore this; we still send to keep parity with our state.
                 self.send_subscription(write, "unsubscribe", channels).await
@@ -335,7 +329,8 @@ impl MassiveWsClient {
     }
 
     async fn touch_message(&self) {
-        self.update_health(|h| h.last_message_ns = Some(now_ns())).await;
+        self.update_health(|h| h.last_message_ns = Some(now_ns()))
+            .await;
     }
 }
 
@@ -421,14 +416,8 @@ fn parse_agg_bar(val: &Value) -> Option<Bar> {
     let high = extract_price(val.get("h")?)?;
     let low = extract_price(val.get("l")?)?;
     let close = extract_price(val.get("c")?)?;
-    let volume = val
-        .get("v")
-        .and_then(extract_u64)
-        .unwrap_or_default();
-    let ts = val
-        .get("t")
-        .and_then(extract_u64)
-        .unwrap_or_else(now_ns);
+    let volume = val.get("v").and_then(extract_u64).unwrap_or_default();
+    let ts = val.get("t").and_then(extract_u64).unwrap_or_else(now_ns);
     Some(Bar {
         symbol,
         open,
@@ -487,8 +476,7 @@ mod tests {
 
     #[test]
     fn parses_status_and_auth() {
-        let txt =
-            r#"[{"ev":"status","status":"connected","message":"Connected Successfully"},{"ev":"status","status":"auth_success","message":"authenticated"}]"#;
+        let txt = r#"[{"ev":"status","status":"connected","message":"Connected Successfully"},{"ev":"status","status":"auth_success","message":"authenticated"}]"#;
         let frame = decode_frame(txt).unwrap();
         assert_eq!(frame.statuses.len(), 2);
         assert!(frame.events.is_empty());

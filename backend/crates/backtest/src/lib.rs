@@ -7,9 +7,9 @@ use std::sync::{
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, NaiveDate, Utc};
-use rand::{rngs::StdRng, Rng, SeedableRng};
 use marketdata::{BarRecord, FlatFileClient, TradeRecord, PRICE_SCALE};
 use matcher::{LimitOrder, OrderType, SimClock as MatcherClock, SimConfig, SimMatchEngine, Tif};
+use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
@@ -206,9 +206,15 @@ pub struct FillRecord {
 
 /// BacktestDataStore wraps Massive flatfiles with local caching.
 #[derive(Clone)]
-pub struct BacktestDataStore {
-    client: FlatFileClient,
-    cache_dir: PathBuf,
+pub enum BacktestDataStore {
+    Massive {
+        client: FlatFileClient,
+        cache_dir: PathBuf,
+    },
+    Synthetic {
+        bars: Arc<HashMap<String, Vec<BarRecord>>>,
+        trades: Arc<HashMap<String, Vec<TradeRecord>>>,
+    },
 }
 
 impl BacktestDataStore {
@@ -216,20 +222,57 @@ impl BacktestDataStore {
         let client = FlatFileClient::new(cfg).await?;
         let cache_dir = cache_dir.as_ref().to_path_buf();
         fs::create_dir_all(&cache_dir).await?;
-        Ok(Self { client, cache_dir })
+        Ok(Self::Massive { client, cache_dir })
     }
 
-    fn cache_path(&self, key: &str) -> PathBuf {
+    /// Build a deterministic synthetic data store for the given spec.
+    /// Prices are simple, monotonically increasing bars; safe for tests and offline runs.
+    pub fn synthetic_from_spec(spec: &BacktestSpec) -> Self {
+        let mut bars = HashMap::new();
+        let trades = HashMap::new();
+        let start_ns_i128 = spec.start.timestamp_nanos_opt().unwrap_or(0);
+        let start_ns = start_ns_i128.max(0) as u64;
+        let end_guess = spec
+            .end
+            .timestamp_nanos_opt()
+            .unwrap_or(start_ns_i128 + 60_000_000_000);
+        let end_ns = end_guess.max(start_ns_i128).max(0) as u64;
+        for inst in &spec.universe {
+            let base = 100.0 * PRICE_SCALE;
+            let bar = BarRecord {
+                symbol: inst.symbol.clone(),
+                open: base as i64,
+                high: (base * 1.01) as i64,
+                low: (base * 0.99) as i64,
+                close: (base * 1.001) as i64,
+                volume: 1_000,
+                start_ts: start_ns,
+                end_ts: end_ns,
+                exchange: None,
+            };
+            bars.insert(inst.symbol.clone(), vec![bar]);
+        }
+        Self::Synthetic {
+            bars: Arc::new(bars),
+            trades: Arc::new(trades),
+        }
+    }
+
+    fn cache_path(cache_dir: &Path, key: &str) -> PathBuf {
         let escaped = key.replace('/', "_");
-        self.cache_dir.join(escaped)
+        cache_dir.join(escaped)
     }
 
-    async fn cache_or_download(&self, key: &str) -> Result<PathBuf> {
-        let path = self.cache_path(key);
+    async fn cache_or_download(
+        client: &FlatFileClient,
+        cache_dir: &Path,
+        key: &str,
+    ) -> Result<PathBuf> {
+        let path = Self::cache_path(cache_dir, key);
         if path.exists() {
             return Ok(path);
         }
-        let mut stream = self.client.download_stream(key).await?;
+        let mut stream = client.download_stream(key).await?;
         let mut file = fs::File::create(&path).await?;
         tokio::io::copy(&mut stream, &mut file).await?;
         file.flush().await?;
@@ -241,34 +284,49 @@ impl BacktestDataStore {
         symbol: &str,
         dates: &[NaiveDate],
     ) -> Result<(Vec<TradeRecord>, Vec<DataSnapshot>)> {
-        let mut records = Vec::new();
-        let mut snapshots = Vec::new();
-        for date in dates {
-            let prefix = format!("stocks/trades/{date}/");
-            let files = self.client.list_flatfiles(&prefix).await?;
-            for file in files {
-                if !file.key.contains(symbol) {
-                    continue;
-                }
-                let local_path = self.cache_or_download(&file.key).await?;
-                let mut rdr = csv::Reader::from_path(&local_path)?;
-                for row in rdr.deserialize::<RawTradeCsv>() {
-                    let row = row?;
-                    if row.symbol != symbol {
-                        continue;
+        match self {
+            BacktestDataStore::Massive { client, cache_dir } => {
+                let mut records = Vec::new();
+                let mut snapshots = Vec::new();
+                for date in dates {
+                    let prefix = format!("stocks/trades/{date}/");
+                    let files = client.list_flatfiles(&prefix).await?;
+                    for file in files {
+                        if !file.key.contains(symbol) {
+                            continue;
+                        }
+                        let local_path =
+                            Self::cache_or_download(client, cache_dir, &file.key).await?;
+                        let mut rdr = csv::Reader::from_path(&local_path)?;
+                        for row in rdr.deserialize::<RawTradeCsv>() {
+                            let row = row?;
+                            if row.symbol != symbol {
+                                continue;
+                            }
+                            records.push(row.into_record());
+                        }
+                        snapshots.push(DataSnapshot {
+                            symbol: symbol.to_string(),
+                            mode: DataMode::Trades,
+                            keys: vec![file.key.clone()],
+                            retrieved_at: Utc::now(),
+                        });
                     }
-                    records.push(row.into_record());
                 }
-                snapshots.push(DataSnapshot {
+                records.sort_by_key(|r| r.ts_ns);
+                Ok((records, snapshots))
+            }
+            BacktestDataStore::Synthetic { trades, .. } => {
+                let records = trades.get(symbol).cloned().unwrap_or_default();
+                let snapshots = vec![DataSnapshot {
                     symbol: symbol.to_string(),
                     mode: DataMode::Trades,
-                    keys: vec![file.key.clone()],
+                    keys: vec!["synthetic".into()],
                     retrieved_at: Utc::now(),
-                });
+                }];
+                Ok((records, snapshots))
             }
         }
-        records.sort_by_key(|r| r.ts_ns);
-        Ok((records, snapshots))
     }
 
     pub async fn load_bars(
@@ -276,34 +334,61 @@ impl BacktestDataStore {
         symbol: &str,
         dates: &[NaiveDate],
     ) -> Result<(Vec<BarRecord>, Vec<DataSnapshot>)> {
-        let mut records = Vec::new();
-        let mut snapshots = Vec::new();
-        for date in dates {
-            let prefix = format!("stocks/bars/1m/{date}/");
-            let files = self.client.list_flatfiles(&prefix).await?;
-            for file in files {
-                if !file.key.contains(symbol) {
-                    continue;
-                }
-                let local_path = self.cache_or_download(&file.key).await?;
-                let mut rdr = csv::Reader::from_path(&local_path)?;
-                for row in rdr.deserialize::<RawBarCsv>() {
-                    let row = row?;
-                    if row.symbol != symbol {
-                        continue;
+        match self {
+            BacktestDataStore::Massive { client, cache_dir } => {
+                let mut records = Vec::new();
+                let mut snapshots = Vec::new();
+                for date in dates {
+                    let prefix = format!("stocks/bars/1m/{date}/");
+                    let files = client.list_flatfiles(&prefix).await?;
+                    for file in files {
+                        if !file.key.contains(symbol) {
+                            continue;
+                        }
+                        let local_path =
+                            Self::cache_or_download(client, cache_dir, &file.key).await?;
+                        let mut rdr = csv::Reader::from_path(&local_path)?;
+                        for row in rdr.deserialize::<RawBarCsv>() {
+                            let row = row?;
+                            if row.symbol != symbol {
+                                continue;
+                            }
+                            records.push(row.into_record());
+                        }
+                        snapshots.push(DataSnapshot {
+                            symbol: symbol.to_string(),
+                            mode: DataMode::Bars,
+                            keys: vec![file.key.clone()],
+                            retrieved_at: Utc::now(),
+                        });
                     }
-                    records.push(row.into_record());
                 }
-                snapshots.push(DataSnapshot {
+                records.sort_by_key(|r| r.start_ts);
+                Ok((records, snapshots))
+            }
+            BacktestDataStore::Synthetic { bars, .. } => {
+                let records = bars.get(symbol).cloned().unwrap_or_else(|| {
+                    vec![BarRecord {
+                        symbol: symbol.to_string(),
+                        open: 0,
+                        high: 0,
+                        low: 0,
+                        close: 0,
+                        volume: 0,
+                        start_ts: 0,
+                        end_ts: 0,
+                        exchange: None,
+                    }]
+                });
+                let snapshots = vec![DataSnapshot {
                     symbol: symbol.to_string(),
                     mode: DataMode::Bars,
-                    keys: vec![file.key.clone()],
+                    keys: vec!["synthetic".into()],
                     retrieved_at: Utc::now(),
-                });
+                }];
+                Ok((records, snapshots))
             }
         }
-        records.sort_by_key(|r| r.start_ts);
-        Ok((records, snapshots))
     }
 }
 
@@ -382,6 +467,16 @@ pub struct SimEngine {
     pnl_by_symbol: HashMap<String, f64>,
 }
 
+pub struct SimOrderRequest {
+    pub account: String,
+    pub symbol: String,
+    pub side: shared::Side,
+    pub qty: i64,
+    pub price: Option<i64>,
+    pub tif: Tif,
+    pub order_type: OrderType,
+}
+
 impl SimEngine {
     pub fn new(
         accounts: &[String],
@@ -433,32 +528,23 @@ impl SimEngine {
         }
     }
 
-    pub fn submit_order(
-        &mut self,
-        account: &str,
-        symbol: &str,
-        side: shared::Side,
-        qty: i64,
-        price: Option<i64>,
-        tif: Tif,
-        order_type: OrderType,
-    ) -> Result<()> {
+    pub fn submit_order(&mut self, req: SimOrderRequest) -> Result<()> {
         let inst = self
             .instruments
-            .get(symbol)
-            .ok_or_else(|| anyhow!("unknown symbol {symbol}"))?
+            .get(&req.symbol)
+            .ok_or_else(|| anyhow!("unknown symbol {}", req.symbol))?
             .clone();
         let marks = self.marks.clone();
         let acc = self
             .accounts
-            .get(account)
-            .ok_or_else(|| anyhow!("unknown account {account}"))?
+            .get(&req.account)
+            .ok_or_else(|| anyhow!("unknown account {}", req.account))?
             .clone();
         let mark_px = marks
-            .get(symbol)
+            .get(&req.symbol)
             .copied()
-            .unwrap_or(price.unwrap_or(inst.tick_size));
-        let notional = (qty.abs() as f64) * (mark_px as f64);
+            .unwrap_or(req.price.unwrap_or(inst.tick_size));
+        let notional = (req.qty.abs() as f64) * (mark_px as f64);
         let im_req = notional * (inst.im_bps as f64) / 10_000.0;
         if acc.equity(&marks) < im_req {
             return Err(anyhow!("insufficient margin for order"));
@@ -466,30 +552,30 @@ impl SimEngine {
 
         let matcher = self
             .matchers
-            .get_mut(symbol)
-            .ok_or_else(|| anyhow!("unknown matcher for {symbol}"))?;
+            .get_mut(&req.symbol)
+            .ok_or_else(|| anyhow!("unknown matcher for {}", req.symbol))?;
         let mut order = LimitOrder {
-            side: if side == shared::Side::Bid {
+            side: if req.side == shared::Side::Bid {
                 shared_book::Side::Bid
             } else {
                 shared_book::Side::Ask
             },
-            price: price.unwrap_or(mark_px),
-            qty,
-            order_type,
-            tif,
+            price: req.price.unwrap_or(mark_px),
+            qty: req.qty,
+            order_type: req.order_type,
+            tif: req.tif,
             client_id: 0,
             trader: 0,
             tp: None,
             sl: None,
             reduce_only: false,
         };
-        if tif == Tif::Ioc {
-            order.order_type = order_type;
+        if req.tif == Tif::Ioc {
+            order.order_type = req.order_type;
         }
         let res = matcher.submit(order, None);
         for exec in res.execs {
-            self.record_fill(account, symbol, &exec);
+            self.record_fill(&req.account, &req.symbol, &exec);
         }
         Ok(())
     }
@@ -499,10 +585,7 @@ impl SimEngine {
             .accounts
             .get_mut(account)
             .expect("account exists for fill");
-        let pos = acc
-            .positions
-            .entry(symbol.to_string())
-            .or_insert_with(PositionState::default);
+        let pos = acc.positions.entry(symbol.to_string()).or_default();
         let signed_qty = if exec.side == shared_book::Side::Bid {
             exec.qty
         } else {
@@ -521,10 +604,7 @@ impl SimEngine {
                 (trade_px - pos.avg_px) * (signed_qty.abs() as f64) * pos.qty.signum() as f64;
             acc.realized_pnl += realized;
             acc.cash += realized;
-            *self
-                .pnl_by_symbol
-                .entry(symbol.to_string())
-                .or_insert(0.0) += realized;
+            *self.pnl_by_symbol.entry(symbol.to_string()).or_insert(0.0) += realized;
         }
         pos.qty = new_qty;
         pos.last_mark = Some(exec.price);
@@ -557,10 +637,7 @@ impl SimEngine {
             fee += notional * (bps / 10_000.0);
         }
         acc.cash -= fee;
-        *self
-            .pnl_by_symbol
-            .entry(symbol.to_string())
-            .or_insert(0.0) -= fee;
+        *self.pnl_by_symbol.entry(symbol.to_string()).or_insert(0.0) -= fee;
 
         self.fills.push(FillRecord {
             symbol: symbol.to_string(),
@@ -600,19 +677,19 @@ impl SimEngine {
         for (account_id, sym, signed_qty, mark_px) in actions {
             let tif = Tif::Ioc;
             let order_type = OrderType::Market;
-            let _ = self.submit_order(
-                &account_id,
-                &sym,
-                if signed_qty > 0 {
+            let _ = self.submit_order(SimOrderRequest {
+                account: account_id,
+                symbol: sym,
+                side: if signed_qty > 0 {
                     shared::Side::Bid
                 } else {
                     shared::Side::Ask
                 },
-                signed_qty.abs(),
-                Some(mark_px),
+                qty: signed_qty.abs(),
+                price: Some(mark_px),
                 tif,
                 order_type,
-            );
+            });
         }
     }
 
@@ -641,7 +718,7 @@ impl SimEngine {
 
     pub fn positions(&self) -> Vec<(String, PositionState)> {
         let mut out = Vec::new();
-        for (_acct, acc) in &self.accounts {
+        for acc in self.accounts.values() {
             for (sym, pos) in &acc.positions {
                 out.push((sym.clone(), pos.clone()));
             }
@@ -745,7 +822,7 @@ mod tests {
             ],
         );
         let events = merge_events(trades, HashMap::new(), DataMode::Trades);
-        let mut ts: Vec<u64> = events
+        let ts: Vec<u64> = events
             .iter()
             .map(|e| match e {
                 HistoricalEvent::Trade(t) => t.ts_ns,
@@ -759,7 +836,7 @@ mod tests {
     fn sim_engine_applies_liquidation() {
         let clock = SimClock::new(0);
         let mut engine = SimEngine::new(
-            &vec!["acct".into()],
+            &["acct".into()],
             100.0,
             vec![InstrumentConfig {
                 symbol: "A".into(),
@@ -772,17 +849,18 @@ mod tests {
             }],
             clock,
             FeeSlippageModel::default(),
+            1,
         );
         engine
-            .submit_order(
-                "acct",
-                "A",
-                shared::Side::Bid,
-                1,
-                Some(100),
-                Tif::Gtc,
-                OrderType::Limit,
-            )
+            .submit_order(SimOrderRequest {
+                account: "acct".into(),
+                symbol: "A".into(),
+                side: shared::Side::Bid,
+                qty: 1,
+                price: Some(100),
+                tif: Tif::Gtc,
+                order_type: OrderType::Limit,
+            })
             .unwrap();
         // price drop should trigger liquidation when marked low
         engine.apply_event(HistoricalEvent::Trade(TradeRecord {
@@ -815,13 +893,20 @@ mod tests {
             funding_interval_secs: 3600,
             funding_bps: 0,
         }];
-        let mut engine_a =
-            SimEngine::new(&vec!["acct".into()], 1_000.0, instruments.clone(), clock.clone(), fee_model.clone(), 7);
+        let mut engine_a = SimEngine::new(
+            &["acct".into()],
+            1_000.0,
+            instruments.clone(),
+            clock.clone(),
+            fee_model.clone(),
+            7,
+        );
         let mut engine_b =
-            SimEngine::new(&vec!["acct".into()], 1_000.0, instruments, clock, fee_model, 7);
+            SimEngine::new(&["acct".into()], 1_000.0, instruments, clock, fee_model, 7);
         let exec = matcher::ExecEvent {
             order_id: 1,
             client_id: 1,
+            trader: 1,
             side: shared_book::Side::Bid,
             order_type: OrderType::Limit,
             tif: Tif::Gtc,
@@ -847,8 +932,14 @@ mod tests {
             funding_interval_secs: 3600,
             funding_bps: 0,
         }];
-        let mut engine =
-            SimEngine::new(&vec!["acct".into()], 1_000.0, instruments, clock.clone(), FeeSlippageModel::default(), 11);
+        let mut engine = SimEngine::new(
+            &["acct".into()],
+            1_000.0,
+            instruments,
+            clock.clone(),
+            FeeSlippageModel::default(),
+            11,
+        );
 
         let (eq0, lev0) = engine.portfolio_point();
         let mut equity_series = vec![eq0];
@@ -864,6 +955,7 @@ mod tests {
         let buy = matcher::ExecEvent {
             order_id: 1,
             client_id: 1,
+            trader: 1,
             side: shared_book::Side::Bid,
             order_type: OrderType::Limit,
             tif: Tif::Gtc,
@@ -887,6 +979,7 @@ mod tests {
         let sell = matcher::ExecEvent {
             order_id: 2,
             client_id: 1,
+            trader: 1,
             side: shared_book::Side::Ask,
             order_type: OrderType::Limit,
             tif: Tif::Gtc,

@@ -17,7 +17,13 @@ pub use provider::{
     spawn_marketdata, MarketDataProvider, MarketdataConfig, MarketdataHandle, MarketdataMode,
     MassiveProvider,
 };
-pub use rest::MassiveRestClient;
+pub use rest::{
+    DailyOpenCloseParams, DailyOpenCloseResponse, GroupedAggsParams, HistoricalAggsParams,
+    MassiveRestClient, ReferenceTicker, ReferenceTickerDetails, ReferenceTickerDetailsRequest,
+    ReferenceTickerDetailsResponse, ReferenceTickerType, ReferenceTickerTypesRequest,
+    ReferenceTickerTypesResponse, ReferenceTickersRequest, ReferenceTickersResponse,
+    RelatedTicker, RelatedTickersResponse,
+};
 pub use types::{
     Bar, BarRecord, FlatFileObject, IndexPrice, MarketSnapshot, QuoteEvent, SpotPriceSample,
     TradeEvent, TradeRecord, PRICE_SCALE,

@@ -1,73 +1,61 @@
-# React + TypeScript + Vite
+# Numitrade Frontend (placeholder shell)
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+This UI has been intentionally cleared down to a minimal shell while keeping the reusable building blocks. Use this guide to run it, understand what’s available, and know where to start rebuilding.
 
-Currently, two official plugins are available:
+## What’s here
+- `src/App.tsx`: Tiny placeholder screen so the app builds.
+- `src/main.tsx`: Vite/React entry.
+- `src/types/domain.ts`: Shared domain types extracted from the old UI (markets, orders, accounts, backtests).
+- `src/lib/aiLab.ts`: In-browser backtesting helpers.
+- `src/lib/massive.ts`: REST helpers for Massive.
+- `src/lib/protocol.ts`: Binary codec for orderbook frames.
+- `src/worker/bookWorker.ts`: WebWorker for shared-buffers/WASM orderbook updates.
+- `src/wasm/book.ts`: Loader/types for the orderbook WASM module.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+## Prereqs
+- Node 20+ (npm).
+- Optional: `wasm-pack` if you plan to rebuild the orderbook WASM (see `package.json` script `wasm:build`).
 
-## React Compiler
+## Setup
+Create `.env.local` in `frontend/` (not committed):
+```
+VITE_API_URL=http://localhost:8080
+VITE_WS_URL=ws://localhost:8080/ws
+VITE_MASSIVE_API_KEY=<your_massive_api_key>
+VITE_MASSIVE_WS_URL=wss://delayed.massive.com/stocks
+VITE_MASSIVE_REST_BASE=https://api.massive.com
+```
+Never commit real keys.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
-
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+Install deps:
+```
+npm install
 ```
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
-
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
-
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+Run dev server:
 ```
+npm run dev
+```
+
+Type-check/build:
+```
+npm run build
+```
+
+## Using the preserved pieces
+- Import domain types from `src/types/domain.ts` into new components to avoid retyping backend shapes.
+- Use `lib/protocol.ts` and `worker/bookWorker.ts` to keep the existing orderbook path (shared buffers + optional WASM).
+- Use `lib/massive.ts` to query Massive REST; it already handles auth headers, timeouts, and parsing.
+- Use `lib/aiLab.ts` for quick client-side backtesting or prototyping strategy UIs.
+
+## Rebuild starting points
+- Replace `src/App.tsx` with your new layout.
+- Wire your routes/components via `src/main.tsx`.
+- If you need styles, add your own global CSS (none are currently shipped).
+
+## WASM note
+If you need the orderbook WASM artifacts, run:
+```
+npm run wasm:build
+```
+This expects `../backend/crates/shared_book` to exist and writes to `public/wasm`.

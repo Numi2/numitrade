@@ -14,8 +14,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = MassiveConfig::from_env()?;
-    let channels_env = env::var("MASSIVE_WS_CHANNELS")
-        .unwrap_or_else(|_| env::var("MASSIVE_WS_SYMBOLS").unwrap_or_else(|_| "AM.AAPL,T.AAPL".into()));
+    let channels_env = env::var("MASSIVE_WS_CHANNELS").unwrap_or_else(|_| {
+        env::var("MASSIVE_WS_SYMBOLS").unwrap_or_else(|_| "AM.AAPL,T.AAPL".into())
+    });
     let channels: Vec<String> = channels_env
         .split(',')
         .map(|s| s.trim().to_string())
@@ -35,8 +36,14 @@ async fn main() -> anyhow::Result<()> {
     let reader = tokio::spawn(async move {
         while let Some(evt) = rx.recv().await {
             match evt {
-                StreamEvent::Trade(t) => info!("trade {} px={} sz={} ts={}", t.symbol, t.price, t.qty, t.ts_ns),
-                StreamEvent::Quote(q) => info!("quote {} bid={}@{} ask={}@{} ts={}", q.symbol, q.bid_sz, q.bid_px, q.ask_sz, q.ask_px, q.ts_ns),
+                StreamEvent::Trade(t) => info!(
+                    "trade {} px={} sz={} ts={}",
+                    t.symbol, t.price, t.qty, t.ts_ns
+                ),
+                StreamEvent::Quote(q) => info!(
+                    "quote {} bid={}@{} ask={}@{} ts={}",
+                    q.symbol, q.bid_sz, q.bid_px, q.ask_sz, q.ask_px, q.ts_ns
+                ),
                 StreamEvent::AggBar(b) => info!(
                     "agg {} o={} h={} l={} c={} v={} ts={}",
                     b.symbol, b.open, b.high, b.low, b.close, b.volume, b.end_ts

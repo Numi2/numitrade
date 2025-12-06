@@ -56,3 +56,17 @@ Query params: `channel=book|trades`, optional `option_id`.
 - Fills enqueue `OptionsDesk.trade(trader, seriesId, sizeDelta, priceX18, isMaker=false)` via relayer key.
 - `SeriesCreated` events hydrate `series` table automatically.
 - Margin/equity uses `CollateralVault.marginBalance`.
+
+## Massive Market Data Proxies (base `/v1/massive`)
+
+These routes proxy Massive data server-side (Bearer token from env `MASSIVE_API_KEY` / `MASSIVE_API_PY` / `massive_api_py`). No Massive creds are exposed to the browser; call them from the frontend using `VITE_API_URL` base.
+
+- `GET /reference/tickers` — mirrors Massive `/v3/reference/tickers`; supports filters (`ticker`, `type`, `market`, `exchange`, `cusip`, `cik`, `date`, `search`, `active`, `ticker.gte`, `ticker.gt`, `ticker.lte`, `ticker.lt`, `order`, `limit`, `sort`).
+- `GET /reference/tickers/{ticker}` — mirrors `/v3/reference/tickers/{ticker}` with optional `date`.
+- `GET /reference/tickers/types` — mirrors `/v3/reference/tickers/types`; optional `asset_class`, `locale`.
+- `GET /related/{ticker}` — mirrors `/v1/related-companies/{ticker}`.
+- `GET /aggs/{ticker}/range/{multiplier}/{timespan}/{from}/{to}` — mirrors `/v2/aggs/ticker/...`; optional `adjusted`, `sort`, `limit`.
+- `GET /grouped/{date}` — mirrors `/v2/aggs/grouped/locale/us/market/stocks/{date}`; optional `adjusted`, `include_otc`.
+- `GET /open-close/{ticker}/{date}` — mirrors `/v1/open-close/{ticker}/{date}`; optional `adjusted`.
+
+Frontend helper: `frontend/src/lib/massive.ts` exports typed fetchers for all routes (accepts optional `apiBase`, `apiKey`, `traderId`, `signal`).

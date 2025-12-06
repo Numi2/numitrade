@@ -102,7 +102,8 @@ pub fn compute_analytics(
     let volatility = if return_series.is_empty() {
         0.0
     } else {
-        let mean = return_series.iter().map(|r| r.return_pct).sum::<f64>() / return_series.len() as f64;
+        let mean =
+            return_series.iter().map(|r| r.return_pct).sum::<f64>() / return_series.len() as f64;
         let var = return_series
             .iter()
             .map(|r| (r.return_pct - mean).powi(2))
@@ -123,16 +124,12 @@ pub fn compute_analytics(
             (1.0 + total_return).powf(1.0 / years) - 1.0
         }
     };
-    let sharpe_like = if volatility == 0.0 {
+    let avg_ret = if return_series.is_empty() {
         0.0
     } else {
-        let avg_ret = if return_series.is_empty() {
-            0.0
-        } else {
-            return_series.iter().map(|r| r.return_pct).sum::<f64>() / return_series.len() as f64
-        };
-        (avg_ret - risk_free_rate) / volatility.max(1e-9)
+        return_series.iter().map(|r| r.return_pct).sum::<f64>() / return_series.len() as f64
     };
+    let sharpe_like = (avg_ret - risk_free_rate) / volatility.max(1e-9);
 
     let mut peak = equity.first().unwrap().equity;
     let mut max_dd = 0.0;
@@ -144,7 +141,11 @@ pub fn compute_analytics(
             peak = pt.equity;
             dd_start_ts = pt.ts_ns;
         }
-        let dd = if peak > 0.0 { (peak - pt.equity) / peak } else { 0.0 };
+        let dd = if peak > 0.0 {
+            (peak - pt.equity) / peak
+        } else {
+            0.0
+        };
         if dd > max_dd {
             max_dd = dd;
             max_dd_duration = pt.ts_ns.saturating_sub(dd_start_ts);
@@ -179,28 +180,37 @@ pub fn compute_analytics(
     } else {
         wins as f64 / (wins + losses) as f64
     };
-    let avg_win = if wins == 0 { 0.0 } else { win_sum / wins as f64 };
-    let avg_loss = if losses == 0 { 0.0 } else { loss_sum / losses as f64 };
-    let payoff = if avg_loss == 0.0 { 0.0 } else { avg_win / avg_loss };
+    let avg_win = if wins == 0 {
+        0.0
+    } else {
+        win_sum / wins as f64
+    };
+    let avg_loss = if losses == 0 {
+        0.0
+    } else {
+        loss_sum / losses as f64
+    };
+    let payoff = if avg_loss == 0.0 {
+        0.0
+    } else {
+        avg_win / avg_loss
+    };
 
     let time_in_market = if leverage.is_empty() {
         0.0
     } else {
-        leverage
-            .iter()
-            .filter(|l| l.gross_exposure > 0.0)
-            .count() as f64
-            / leverage.len() as f64
+        leverage.iter().filter(|l| l.gross_exposure > 0.0).count() as f64 / leverage.len() as f64
     };
     let exposure = if leverage.is_empty() {
         0.0
     } else {
         leverage.iter().map(|l| l.leverage).sum::<f64>() / leverage.len() as f64
     };
-    let max_leverage = leverage
-        .iter()
-        .map(|l| l.leverage)
-        .fold(0.0_f64, |max, v| if v > max { v } else { max });
+    let max_leverage =
+        leverage
+            .iter()
+            .map(|l| l.leverage)
+            .fold(0.0_f64, |max, v| if v > max { v } else { max });
 
     AnalyticsResult {
         metrics: BacktestMetrics {

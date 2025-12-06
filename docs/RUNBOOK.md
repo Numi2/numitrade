@@ -11,7 +11,7 @@ Minimal steps to run, test, and smoke-check the system locally or in CI.
   - `DATABASE_URL` — Postgres connection.
   - `RPC_URL` — chain RPC.
   - `MD_SOURCE` — `sim` or `binance` or `massive`.
-  - For Massive: `MASSIVE_API_KEY`, `MASSIVE_API_BASE_URL`, `MASSIVE_WS_BASE_URL`, `MASSIVE_S3_ACCESS_KEY_ID`, `MASSIVE_S3_SECRET_ACCESS_KEY`, `MASSIVE_S3_ENDPOINT`, `MASSIVE_S3_BUCKET`.
+  - For Massive: `MASSIVE_API_KEY` (or `MASSIVE_API_PY` / `massive_api_py`), `MASSIVE_API_BASE_URL`, `MASSIVE_WS_BASE_URL`, `MASSIVE_S3_ACCESS_KEY_ID`, `MASSIVE_S3_SECRET_ACCESS_KEY`, `MASSIVE_S3_ENDPOINT`, `MASSIVE_S3_BUCKET`.
   - Optional tuning: `MD_TWAP_NS`, `MD_STALE_NS`, `PRICE_GUARD_BPS`, `FUNDING_INTERVAL_SECS`, `LIQ_INTERVAL_SECS`.
 - Frontend:
   - `VITE_API_URL`, `VITE_WS_URL` to point at backend.

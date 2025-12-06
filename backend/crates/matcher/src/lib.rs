@@ -451,7 +451,7 @@ pub fn spawn_with_config_and_oracle(
                             ts_ns: current_time_ns(),
                         };
                         if let Err(reason) =
-                            persist_and_fanout(&mut wal, &delta_tx, &[delta.clone()])
+                            persist_and_fanout(&mut wal, &delta_tx, std::slice::from_ref(&delta))
                         {
                             ack.reason = Some(reason);
                         } else {
@@ -550,7 +550,8 @@ pub fn spawn_with_config_and_oracle(
                             seq,
                             ts_ns,
                         };
-                        match persist_and_fanout(&mut wal, &delta_tx, &[delta.clone()]) {
+                        match persist_and_fanout(&mut wal, &delta_tx, std::slice::from_ref(&delta))
+                        {
                             Ok(_) => {
                                 engine.book.apply_delta(&delta);
                                 seq = delta.seq.saturating_add(1);
@@ -1258,10 +1259,14 @@ fn restore_state(cfg: &Config, symbol: &str) -> Result<RestoreState> {
             }
             let len = u32::from_le_bytes(len_buf) as usize;
             let mut crc_buf = [0u8; 4];
-            file.read_exact(&mut crc_buf)?;
+            if file.read_exact(&mut crc_buf).is_err() {
+                break;
+            }
             let crc = u32::from_le_bytes(crc_buf);
             let mut payload = vec![0u8; len];
-            file.read_exact(&mut payload)?;
+            if file.read_exact(&mut payload).is_err() {
+                break;
+            }
             if compute_crc(&payload) != crc {
                 warn!("wal crc mismatch, stopping replay");
                 break;
@@ -1365,7 +1370,10 @@ mod tests {
                     reduce_only: false,
                 };
                 let res = h.submit(order).await.expect("submit");
-                assert!(res.ack.seq >= 0);
+                assert!(
+                    res.ack.seq > 0,
+                    "ack seq should be positive and monotonic per submit"
+                );
             }));
         }
         for t in tasks {
@@ -1404,5 +1412,128 @@ mod tests {
         }
         let restored = restore_state(&cfg, "TEST").unwrap();
         assert_eq!(restored.next_seq, 1);
+    }
+
+    #[tokio::test]
+    async fn wal_replay_restores_book_state() {
+        let dir = env::temp_dir().join(format!(
+            "wal-roundtrip-{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let wal_path = dir.join("wal.log");
+        let snapshot_path = dir.join("snap.bin");
+        let cfg = Config {
+            wal_path,
+            snapshot_path,
+            snapshot_every: 1,
+            max_qty: DEFAULT_MAX_QTY,
+            max_notional: DEFAULT_MAX_NOTIONAL,
+            price_guard_bps: None,
+        };
+
+        let (handle, mut delta_rx, mut exec_rx) =
+            spawn_with_config_and_oracle("ROUND", cfg.clone(), None);
+        tokio::spawn(async move { while delta_rx.recv().await.is_some() {} });
+        tokio::spawn(async move { while exec_rx.recv().await.is_some() {} });
+
+        let buy = LimitOrder {
+            side: Side::Bid,
+            price: 100,
+            qty: 2,
+            order_type: OrderType::Limit,
+            tif: Tif::Gtc,
+            client_id: 1,
+            trader: 1,
+            tp: None,
+            sl: None,
+            reduce_only: false,
+        };
+        let sell = LimitOrder {
+            side: Side::Ask,
+            price: 101,
+            qty: 1,
+            order_type: OrderType::Limit,
+            tif: Tif::Gtc,
+            client_id: 2,
+            trader: 2,
+            tp: None,
+            sl: None,
+            reduce_only: false,
+        };
+        handle.submit(buy).await.unwrap();
+        handle.submit(sell).await.unwrap();
+        let snap_before = handle.snapshot().await.unwrap();
+
+        drop(handle);
+        // allow task to flush
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let restored = restore_state(&cfg, "ROUND").unwrap();
+        let restored_snap = BookSnapshot {
+            bids: collect_levels(&restored.engine.book.bids, true),
+            asks: collect_levels(&restored.engine.book.asks, false),
+            seq: restored.engine.book.seq,
+            ts_ns: restored.engine.book.ts_ns,
+        };
+
+        assert_eq!(snap_before.seq, restored_snap.seq);
+        assert_eq!(snap_before.bids, restored_snap.bids);
+        assert_eq!(snap_before.asks, restored_snap.asks);
+    }
+
+    #[test]
+    fn wal_partial_entry_is_ignored() {
+        let dir = env::temp_dir().join(format!(
+            "wal-partial-{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let wal_path = dir.join("wal.log");
+        let snapshot_path = dir.join("snap.bin");
+        let cfg = Config {
+            wal_path: wal_path.clone(),
+            snapshot_path,
+            snapshot_every: 100,
+            max_qty: DEFAULT_MAX_QTY,
+            max_notional: DEFAULT_MAX_NOTIONAL,
+            price_guard_bps: None,
+        };
+
+        // write one valid delta then an incomplete entry
+        let mut wal = WalWriter::create(&cfg.wal_path).unwrap();
+        let delta = BookDelta {
+            side: Side::Bid,
+            price: 100,
+            qty: 5,
+            seq: 1,
+            ts_ns: 1,
+        };
+        wal.append(&delta).unwrap();
+        {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(&cfg.wal_path)
+                .unwrap();
+            let len: u32 = 8; // claim 8 bytes, write fewer to trigger partial read
+            file.write_all(&len.to_le_bytes()).unwrap();
+            file.write_all(&0u32.to_le_bytes()).unwrap();
+            file.write_all(&[1u8, 2]).unwrap();
+            file.sync_all().unwrap();
+        }
+
+        let restored = restore_state(&cfg, "PARTIAL").unwrap();
+        // partial entry should be ignored; next_seq should advance by one valid delta
+        assert_eq!(restored.next_seq, 2);
+        let best_bid = restored.engine.book.best_bid().unwrap();
+        assert_eq!(best_bid.price, 100);
+        assert_eq!(best_bid.qty, 5);
     }
 }

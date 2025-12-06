@@ -102,7 +102,7 @@ pub fn encode_frame(msg_type: MsgType, seq: u64, body: &[u8]) -> Vec<u8> {
 
 /// Decode a raw frame buffer, verifying header length and CRC.
 /// Returns the parsed header and a slice to the body.
-pub fn parse_frame<'a>(buf: &'a [u8]) -> Result<(FrameHeader, &'a [u8])> {
+pub fn parse_frame(buf: &[u8]) -> Result<(FrameHeader, &[u8])> {
     if buf.len() < HEADER_LEN {
         return Err(anyhow!("buffer too small for header"));
     }
@@ -355,7 +355,7 @@ pub enum Side {
     Ask,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PriceLevel {
     pub price: i64,
     pub qty: i64,
@@ -406,6 +406,10 @@ impl BookSide {
 
     pub fn len(&self) -> usize {
         self.prices.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.prices.is_empty()
     }
 
     pub fn level(&self, idx: usize) -> Option<PriceLevel> {

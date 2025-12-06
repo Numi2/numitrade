@@ -33,6 +33,7 @@ chrono = { workspace = true }
 sled = "0.34"
 async-trait = "0.1"
 dashmap = "5"
+synthetic = { path = "../synthetic" }
 
 [dev-dependencies]
 tower = "0.5"

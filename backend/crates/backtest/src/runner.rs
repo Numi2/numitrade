@@ -8,7 +8,7 @@ use tokio::task::JoinHandle;
 use crate::strategy::{OrderRequest, StrategyContextView, StrategyLimits, WasmStrategy};
 use crate::{
     analytics, merge_events, BacktestDataStore, BacktestSpec, DataMode, HistoricalEvent, SimClock,
-    SimEngine, StrategyResult,
+    SimEngine, SimOrderRequest, StrategyResult,
 };
 
 pub struct BacktestRunner {
@@ -46,7 +46,7 @@ async fn run_single(
     let start_ns = spec.start.timestamp_nanos_opt().unwrap_or(0) as u64;
     let clock = SimClock::new(start_ns);
     let mut engine = SimEngine::new(
-        &vec!["default".to_string()],
+        &["default".to_string()],
         spec.initial_capital,
         spec.universe.clone(),
         clock.clone(),
@@ -169,15 +169,15 @@ async fn run_single(
 
 fn apply_orders(engine: &mut SimEngine, orders: Vec<OrderRequest>) -> Result<()> {
     for order in orders {
-        engine.submit_order(
-            "default",
-            &order.symbol,
-            order.side,
-            order.qty,
-            order.price,
-            order.tif,
-            order.order_type,
-        )?;
+        engine.submit_order(SimOrderRequest {
+            account: "default".into(),
+            symbol: order.symbol.clone(),
+            side: order.side,
+            qty: order.qty,
+            price: order.price,
+            tif: order.tif,
+            order_type: order.order_type,
+        })?;
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use axum::{
     extract::{
@@ -14,6 +14,9 @@ use backtest::{
     BacktestRunner, BacktestSpec, DataMode as BtDataMode, FeeSlippageModel as BtFeeModel,
     InstrumentConfig as BtInstrument, StrategySpec as BtStrategy,
 };
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use chrono::TimeZone;
 use dashmap::DashMap;
 use futures::{SinkExt, StreamExt};
 use marketdata::{spawn_marketdata, MarketdataConfig, MarketdataMode, MassiveConfig};
@@ -44,11 +47,22 @@ use std::sync::atomic::AtomicI64;
 use std::{
     collections::HashMap,
     env,
-    path::PathBuf,
+    path::{Path as FsPath, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    time::UNIX_EPOCH,
+};
+use synthetic::{
+    model::instrument::{InstrumentId, OptionSide},
+    oracle::MarkPrice,
+    perp::{
+        PerpetualAmericanIndexEngine, RateProvider as SynthRateProvider,
+        VolProvider as SynthVolProvider,
+    },
+    pricing::perpetual_american::{PerpetualAmericanOption, PerpetualAmericanPricer},
+    vol::{RealizedVolConfig, RealizedVolProvider},
 };
 use tokio::{
     net::TcpListener,
@@ -74,8 +88,10 @@ struct AppState {
     mark_oracle: Arc<MarkOracle>,
     accounts: AccountStore,
     instrument: InstrumentInfo,
+    instrument_id: InstrumentId,
+    vol_provider: SharedVolProvider,
+    perp_index: Arc<PerpetualAmericanIndexEngine<SharedVolProvider, EnvRateProvider>>,
     order_limiter: RateLimiter,
-    auth_limiter: RateLimiter,
     backtest_jobs: BacktestStore,
     backtest_cache: PathBuf,
     massive_cfg: Option<MassiveConfig>,
@@ -103,14 +119,18 @@ struct BacktestJob {
 #[async_trait]
 trait BacktestJobStore: Send + Sync {
     async fn enqueue_job(&self, spec: BacktestSpec) -> anyhow::Result<BacktestJob>;
-    async fn update_status(&self, id: &str, status: BacktestStatus, err: Option<String>) -> anyhow::Result<()>;
+    async fn update_status(
+        &self,
+        id: &str,
+        status: BacktestStatus,
+        err: Option<String>,
+    ) -> anyhow::Result<()>;
     async fn store_result(
         &self,
         id: &str,
         summary: backtest::analytics::BacktestMetrics,
         path: PathBuf,
     ) -> anyhow::Result<()>;
-    async fn load_spec(&self, id: &str) -> Option<BacktestSpec>;
     async fn load_job(&self, id: &str) -> Option<BacktestJob>;
 }
 
@@ -125,7 +145,7 @@ struct SledBacktestJobStore {
 impl SledBacktestJobStore {
     /// Durable sled-backed store; the type implements `BacktestJobStore` so a SQL
     /// backend can replace it by providing another implementation.
-    fn open(path: &Path) -> anyhow::Result<Self> {
+    fn open(path: &FsPath) -> anyhow::Result<Self> {
         let db = sled::open(path)?;
         let mut map = HashMap::new();
         if let Ok(tree) = db.open_tree("backtests") {
@@ -168,7 +188,12 @@ impl BacktestJobStore for SledBacktestJobStore {
         Ok(job)
     }
 
-    async fn update_status(&self, id: &str, status: BacktestStatus, err: Option<String>) -> anyhow::Result<()> {
+    async fn update_status(
+        &self,
+        id: &str,
+        status: BacktestStatus,
+        err: Option<String>,
+    ) -> anyhow::Result<()> {
         let mut guard = self.inner.lock().await;
         let job = guard
             .get_mut(id)
@@ -191,10 +216,6 @@ impl BacktestJobStore for SledBacktestJobStore {
         job.summary = Some(summary);
         job.result_path = Some(path);
         self.persist_job(job)
-    }
-
-    async fn load_spec(&self, id: &str) -> Option<BacktestSpec> {
-        self.inner.lock().await.get(id).map(|j| j.spec.clone())
     }
 
     async fn load_job(&self, id: &str) -> Option<BacktestJob> {
@@ -260,15 +281,6 @@ static MARKETDATA_STALENESS: Lazy<HistogramVec> = Lazy::new(|| {
         "Staleness of inbound market data",
         &["source"],
         prometheus::exponential_buckets(0.001, 1.8, 8).expect("buckets")
-    )
-    .expect("metric registration")
-});
-
-static MARKETDATA_RECONNECTS: Lazy<IntCounterVec> = Lazy::new(|| {
-    register_int_counter_vec!(
-        "marketdata_reconnects_total",
-        "Reconnect attempts for market data sources",
-        &["source"]
     )
     .expect("metric registration")
 });
@@ -402,16 +414,16 @@ impl AccountStore {
             .unwrap_or((self.default_im_bps, self.default_mm_bps))
     }
 
-    async fn aggregate_snapshot(
-        &self,
-        marks: &HashMap<String, f64>,
-    ) -> AggregateSnapshot {
-        let guard = self.accounts.lock().await;
+    async fn aggregate_snapshot(&self, marks: &HashMap<String, f64>) -> AggregateSnapshot {
+        let accounts: Vec<Account> = {
+            let guard = self.accounts.lock().await;
+            guard.values().cloned().collect()
+        };
         let mut notional = 0.0;
         let mut locked = 0.0;
         let mut maintenance = 0.0;
         let mut equity = 0.0;
-        for (_trader, account) in guard.iter() {
+        for account in accounts.iter() {
             let (acct_equity, _, _) = Self::equity_components(account, marks);
             equity += acct_equity;
             for (sym, pos) in &account.positions {
@@ -436,12 +448,7 @@ impl AccountStore {
         }
     }
 
-    async fn apply_funding(
-        &self,
-        symbol: &str,
-        mark_px: f64,
-        rate_bps: f64,
-    ) -> (usize, f64) {
+    async fn apply_funding(&self, symbol: &str, mark_px: f64, rate_bps: f64) -> (usize, f64) {
         let mut guard = self.accounts.lock().await;
         let mut applied = 0usize;
         let mut net_payment = 0.0;
@@ -580,11 +587,7 @@ impl AccountStore {
         let (im_bps, _mm_bps) = self.margin_params(symbol).await;
 
         // Projected position after this order.
-        let current_pos = account
-            .positions
-            .get(symbol)
-            .cloned()
-            .unwrap_or_default();
+        let current_pos = account.positions.get(symbol).cloned().unwrap_or_default();
         let projected_qty = match side {
             shared::Side::Bid => current_pos.qty.saturating_add(qty),
             shared::Side::Ask => current_pos.qty.saturating_sub(qty),
@@ -609,11 +612,7 @@ impl AccountStore {
         let mut marks = HashMap::new();
         marks.insert(symbol.to_string(), mark_px);
         let (im_bps, mm_bps) = self.margin_params(symbol).await;
-        let pos = account
-            .positions
-            .get(symbol)
-            .cloned()
-            .unwrap_or_default();
+        let pos = account.positions.get(symbol).cloned().unwrap_or_default();
         let unrealized = (mark_px - pos.avg_px) * (pos.qty as f64);
         let (equity, _realized_total, _) = Self::equity_components(&account, &marks);
         let notional = (pos.qty.abs() as f64) * mark_px;
@@ -661,25 +660,125 @@ impl MarkOracle {
     }
 
     fn mark_price_for(&self, symbol: &str) -> Option<i64> {
-        self.marks
-            .get(symbol)
-            .and_then(|px| {
-                let v = px.load(Ordering::Relaxed);
-                if v > 0 { Some(v) } else { None }
-            })
+        self.marks.get(symbol).and_then(|px| {
+            let v = px.load(Ordering::Relaxed);
+            if v > 0 {
+                Some(v)
+            } else {
+                None
+            }
+        })
     }
 }
 
 impl PriceOracle for MarkOracle {
     fn mark_price(&self) -> Option<i64> {
         // best-effort: return the first available mark
-        self.marks
-            .iter()
-            .find_map(|entry| {
-                let v = entry.load(Ordering::Relaxed);
-                if v > 0 { Some(v) } else { None }
-            })
+        self.marks.iter().find_map(|entry| {
+            let v = entry.load(Ordering::Relaxed);
+            if v > 0 {
+                Some(v)
+            } else {
+                None
+            }
+        })
     }
+}
+
+fn mark_map_for(symbol: &str, oracle: &MarkOracle) -> HashMap<String, f64> {
+    let mut marks = HashMap::new();
+    if let Some(px) = oracle.mark_price_for(symbol) {
+        marks.insert(symbol.to_string(), px as f64);
+    }
+    marks
+}
+
+#[derive(Clone)]
+struct SharedVolProvider {
+    inner: Arc<RealizedVolProvider>,
+}
+
+impl SharedVolProvider {
+    fn new(cfg: RealizedVolConfig) -> Self {
+        Self {
+            inner: Arc::new(RealizedVolProvider::new(cfg)),
+        }
+    }
+
+    fn observe_mark(&self, underlying: InstrumentId, mark: &MarkPrice) {
+        self.inner.on_underlying_mark(underlying, mark);
+    }
+}
+
+impl SynthVolProvider for SharedVolProvider {
+    fn implied_vol(&self, underlying: InstrumentId, strike: f64, tenor_years: f64) -> f64 {
+        self.inner.implied_vol(underlying, strike, tenor_years)
+    }
+}
+
+#[derive(Clone)]
+struct EnvRateProvider {
+    risk_free: f64,
+    carry: f64,
+}
+
+impl EnvRateProvider {
+    fn from_env() -> Self {
+        let risk_free_bps = env::var("RISK_FREE_BPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0f64);
+        let carry_bps = env::var("CARRY_BPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0f64);
+        Self {
+            risk_free: risk_free_bps / 10_000.0,
+            carry: carry_bps / 10_000.0,
+        }
+    }
+}
+
+impl SynthRateProvider for EnvRateProvider {
+    fn risk_free_rate(&self, _ccy: &str) -> f64 {
+        self.risk_free
+    }
+
+    fn carry_rate(&self, _underlying: InstrumentId) -> f64 {
+        self.carry
+    }
+}
+
+fn market_event_to_mark(
+    evt: &MarketEvent,
+    symbol: &str,
+    instrument: InstrumentId,
+) -> Option<MarkPrice> {
+    let (ts_ns, mid, bid, ask) = match evt {
+        MarketEvent::Quote(q) if q.symbol == symbol => {
+            let mid = 0.5 * (q.bid_px as f64 + q.ask_px as f64);
+            (q.ts_ns, mid, q.bid_px as f64, q.ask_px as f64)
+        }
+        MarketEvent::Trade(t) if t.symbol == symbol => {
+            let px = t.price as f64;
+            (t.ts_ns, px, px, px)
+        }
+        MarketEvent::Index(ix) | MarketEvent::Mark(ix) if ix.symbol == symbol => {
+            let px = ix.mark_px as f64;
+            (ix.ts_ns, px, px, px)
+        }
+        _ => return None,
+    };
+
+    let ts = UNIX_EPOCH.checked_add(Duration::from_nanos(ts_ns))?;
+    Some(MarkPrice {
+        ts,
+        fast_mid: mid,
+        risk_mid: mid,
+        bid,
+        ask,
+        instrument,
+    })
 }
 
 #[derive(Clone)]
@@ -717,9 +816,7 @@ impl FundingEngine {
             .accounts
             .apply_funding(&self.symbol, mark_px as f64, rate as f64)
             .await;
-        FUNDING_RUNS
-            .with_label_values(&[&self.symbol, "ok"])
-            .inc();
+        FUNDING_RUNS.with_label_values(&[&self.symbol, "ok"]).inc();
         let direction = if net_payment >= 0.0 {
             "longs_pay"
         } else {
@@ -892,18 +989,24 @@ async fn main() -> Result<()> {
         env::var("EVENT_LOG_PATH").unwrap_or_else(|_| format!("data/{symbol}-events.log")),
     );
     let instrument = load_instrument(&symbol);
+    let instrument_id = env::var("INSTRUMENT_ID")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(InstrumentId)
+        .unwrap_or(InstrumentId(1));
+    let vol_provider = SharedVolProvider::new(RealizedVolConfig::default());
+    let rate_provider = EnvRateProvider::from_env();
+    let perp_index = Arc::new(PerpetualAmericanIndexEngine {
+        pricer: PerpetualAmericanPricer,
+        vol_provider: vol_provider.clone(),
+        rate_provider: rate_provider.clone(),
+        ccy: env::var("CCY").unwrap_or_else(|_| "USD".to_string()),
+    });
     let order_limiter = RateLimiter::new(
         env::var("ORDER_RATE_LIMIT_PER_SEC")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(200),
-        Duration::from_secs(1),
-    );
-    let auth_limiter = RateLimiter::new(
-        env::var("AUTH_RATE_LIMIT_PER_SEC")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(40),
         Duration::from_secs(1),
     );
 
@@ -924,7 +1027,7 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(500);
-    let accounts = AccountStore::new(im_bps, mm_bps, &[symbol.clone()]);
+    let accounts = AccountStore::new(im_bps, mm_bps, std::slice::from_ref(&symbol));
     let md_mode = env::var("MD_SOURCE")
         .unwrap_or_else(|_| "sim".into())
         .to_ascii_lowercase();
@@ -962,11 +1065,18 @@ async fn main() -> Result<()> {
         let tx = md_tx.clone();
         let log = event_log.clone();
         let mark = mark_oracle.clone();
+        let vol = vol_provider.clone();
+        let symbol_for_vol = symbol.clone();
+        let inst_id_for_vol = instrument_id;
         tokio::spawn(async move {
             while let Ok(evt) = rx.recv().await {
                 let _ = tx.send(evt.clone());
                 let _ = log.append_market(&evt).await;
                 mark.observe(&evt);
+                if let Some(mark_px) = market_event_to_mark(&evt, &symbol_for_vol, inst_id_for_vol)
+                {
+                    vol.observe_mark(inst_id_for_vol, &mark_px);
+                }
                 record_md_staleness(&evt);
             }
         });
@@ -1033,7 +1143,8 @@ async fn main() -> Result<()> {
 
     let backtest_db_path =
         env::var("BACKTEST_DB_PATH").unwrap_or_else(|_| "data/backtests.db".into());
-    let backtest_jobs = Arc::new(SledBacktestJobStore::open(Path::new(&backtest_db_path))?) as BacktestStore;
+    let backtest_jobs =
+        Arc::new(SledBacktestJobStore::open(FsPath::new(&backtest_db_path))?) as BacktestStore;
     let backtest_cache =
         PathBuf::from(env::var("BACKTEST_CACHE_DIR").unwrap_or_else(|_| "data/backtests".into()));
     let _ = std::fs::create_dir_all(&backtest_cache);
@@ -1052,8 +1163,10 @@ async fn main() -> Result<()> {
         mark_oracle,
         accounts,
         instrument,
+        instrument_id,
+        vol_provider,
+        perp_index,
         order_limiter,
-        auth_limiter,
         backtest_jobs,
         backtest_cache,
         massive_cfg,
@@ -1070,7 +1183,7 @@ async fn main() -> Result<()> {
 /// - Order entry: `/ws-oe`, `/api/orders`, `/api/orders/:id/cancel`, `/api/orders/:id/replace`
 /// - Book snapshot: `/snapshot`, `/api/book`
 /// - Ops: `/healthz`, `/metrics`
-/// All `/api/*` routes require `x-api-key` or `Authorization: Bearer <key>` when configured.
+///   All `/api/*` routes require `x-api-key` or `Authorization: Bearer <key>` when configured.
 fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/ws-feed", get(ws_full_handler))
@@ -1082,6 +1195,7 @@ fn build_router(state: AppState) -> Router {
         .route("/healthz", get(health_handler))
         .route("/metrics", get(metrics_handler))
         .route("/api/book", get(book_handler))
+        .route("/api/perp-index", get(perp_index_handler))
         .route("/api/instruments", get(instruments_handler))
         .route("/api/account/:trader", get(account_handler))
         .route("/api/balances/:trader", get(balances_handler))
@@ -1133,6 +1247,23 @@ async fn snapshot_handler(State(state): State<AppState>) -> impl IntoResponse {
 #[derive(Deserialize, Default)]
 struct BookQuery {
     depth: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+struct PerpIndexQuery {
+    strike: Option<f64>,
+    side: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PerpIndexResponse {
+    price: f64,
+    delta: f64,
+    theta: f64,
+    implied_vol: f64,
+    mark: f64,
+    strike: f64,
+    side: String,
 }
 
 #[derive(Deserialize)]
@@ -1196,11 +1327,21 @@ struct AggregateSnapshot {
 }
 
 #[derive(Serialize)]
+struct AccountOverview {
+    account: AccountSnapshot,
+    aggregate: AggregateSnapshot,
+}
+
+#[derive(Serialize)]
 struct BalanceResponse {
     cash: f64,
     realized: f64,
     unrealized: f64,
     equity: f64,
+    notional: f64,
+    locked_margin: f64,
+    free_margin: f64,
+    maintenance_margin: f64,
 }
 
 #[derive(Serialize)]
@@ -1214,6 +1355,8 @@ struct MarginResponse {
     im: f64,
     mm: f64,
     equity: f64,
+    locked_margin: f64,
+    free_margin: f64,
 }
 
 async fn health_handler() -> impl IntoResponse {
@@ -1265,6 +1408,61 @@ async fn book_handler(
     }
 }
 
+async fn perp_index_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<PerpIndexQuery>,
+) -> impl IntoResponse {
+    if !authorize(&headers, &state.api_key) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+
+    let Some(mark_px) = state
+        .mark_oracle
+        .mark_price_for(&state.instrument.symbol)
+        .map(|px| px as f64)
+    else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "no_mark"})),
+        )
+            .into_response();
+    };
+
+    let strike = query.strike.unwrap_or(mark_px);
+    let side = match query.side.as_deref().map(|s| s.to_ascii_lowercase()) {
+        Some(s) if s == "put" => OptionSide::Put,
+        _ => OptionSide::Call,
+    };
+    let inst = PerpetualAmericanOption {
+        series_id: state.instrument_id.0,
+        underlying: state.instrument_id,
+        side,
+        strike,
+    };
+    let vol = state
+        .vol_provider
+        .implied_vol(state.instrument_id, strike, 0.0);
+    let idx = state.perp_index.compute_index(&inst, mark_px);
+    let resp = PerpIndexResponse {
+        price: idx.index_price,
+        delta: idx.delta,
+        theta: idx.theta,
+        implied_vol: vol,
+        mark: mark_px,
+        strike,
+        side: match side {
+            OptionSide::Call => "call".to_string(),
+            OptionSide::Put => "put".to_string(),
+        },
+    };
+    (StatusCode::OK, Json(resp)).into_response()
+}
+
 async fn instruments_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1314,15 +1512,18 @@ async fn account_handler(
         )
             .into_response();
     }
-    let mark_px = state
-        .mark_oracle
-        .mark_price_for(&state.instrument.symbol)
-        .unwrap_or(0) as f64;
+    let marks = mark_map_for(&state.instrument.symbol, &state.mark_oracle);
+    let mark_px = marks.get(&state.instrument.symbol).copied().unwrap_or(0.0);
     let snap = state
         .accounts
         .snapshot(trader, &state.instrument.symbol, mark_px)
         .await;
-    (StatusCode::OK, Json(snap)).into_response()
+    let aggregate = state.accounts.aggregate_snapshot(&marks).await;
+    let resp = AccountOverview {
+        account: snap,
+        aggregate,
+    };
+    (StatusCode::OK, Json(resp)).into_response()
 }
 
 async fn balances_handler(
@@ -1351,10 +1552,8 @@ async fn balances_handler(
         )
             .into_response();
     }
-    let mark_px = state
-        .mark_oracle
-        .mark_price_for(&state.instrument.symbol)
-        .unwrap_or(0) as f64;
+    let marks = mark_map_for(&state.instrument.symbol, &state.mark_oracle);
+    let mark_px = marks.get(&state.instrument.symbol).copied().unwrap_or(0.0);
     let snap = state
         .accounts
         .snapshot(trader, &state.instrument.symbol, mark_px)
@@ -1364,6 +1563,10 @@ async fn balances_handler(
         realized: snap.realized,
         unrealized: snap.unrealized,
         equity: snap.equity,
+        notional: snap.notional,
+        locked_margin: snap.locked_margin,
+        free_margin: snap.free_margin,
+        maintenance_margin: snap.maintenance_margin,
     };
     (StatusCode::OK, Json(resp)).into_response()
 }
@@ -1435,10 +1638,8 @@ async fn margin_handler(
         )
             .into_response();
     }
-    let mark_px = state
-        .mark_oracle
-        .mark_price_for(&state.instrument.symbol)
-        .unwrap_or(0) as f64;
+    let marks = mark_map_for(&state.instrument.symbol, &state.mark_oracle);
+    let mark_px = marks.get(&state.instrument.symbol).copied().unwrap_or(0.0);
     let snap = state
         .accounts
         .snapshot(trader, &state.instrument.symbol, mark_px)
@@ -1447,6 +1648,8 @@ async fn margin_handler(
         im: snap.im,
         mm: snap.mm,
         equity: snap.equity,
+        locked_margin: snap.locked_margin,
+        free_margin: snap.free_margin,
     };
     (StatusCode::OK, Json(resp)).into_response()
 }
@@ -1471,6 +1674,13 @@ async fn rest_submit_handler(
         )
             .into_response();
     }
+    if body.tp.is_some() || body.sl.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "tp_sl_not_supported"})),
+        )
+            .into_response();
+    }
     let client_id = body
         .client_id
         .unwrap_or_else(|| NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
@@ -1488,9 +1698,7 @@ async fn rest_submit_handler(
         body.tif.as_deref(),
         body.order_type.as_deref(),
         client_id,
-        state
-            .mark_oracle
-            .mark_price_for(&state.instrument.symbol),
+        state.mark_oracle.mark_price_for(&state.instrument.symbol),
     ) {
         Ok(o) => o,
         Err(err) => {
@@ -1682,9 +1890,7 @@ async fn rest_replace_handler(
         body.tif.as_deref(),
         body.order_type.as_deref(),
         client_id,
-                state
-                    .mark_oracle
-                    .mark_price_for(&state.instrument.symbol),
+        state.mark_oracle.mark_price_for(&state.instrument.symbol),
     ) {
         Ok(o) => o,
         Err(err) => {
@@ -1989,9 +2195,7 @@ async fn handle_client_frame(
                 tif: Some(map_tif(cmd.tif)),
                 order_type: Some(map_order_type(cmd.order_type)),
                 client_id: session_id,
-                reference_price: state
-                    .mark_oracle
-                    .mark_price_for(&state.instrument.symbol),
+                reference_price: state.mark_oracle.mark_price_for(&state.instrument.symbol),
                 tp: None,
                 sl: None,
                 trader: Some(session_id),
@@ -2120,9 +2324,7 @@ async fn handle_client_frame(
                 tif: Some(map_tif(cmd.tif)),
                 order_type: Some(map_order_type(cmd.order_type)),
                 client_id: session_id,
-                reference_price: state
-                    .mark_oracle
-                    .mark_price_for(&state.instrument.symbol),
+                reference_price: state.mark_oracle.mark_price_for(&state.instrument.symbol),
                 tp: None,
                 sl: None,
                 trader: Some(session_id),
@@ -2295,16 +2497,14 @@ async fn handle_text_command(
                 .get("reduce_only")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-    let intent = match build_order_intent(
+            let intent = match build_order_intent(
                 side_raw,
                 qty,
                 price,
                 tif,
                 order_type,
                 session_id,
-        state
-            .mark_oracle
-            .mark_price_for(&state.instrument.symbol),
+                state.mark_oracle.mark_price_for(&state.instrument.symbol),
             ) {
                 Ok(o) => o,
                 Err(err) => {
@@ -2437,9 +2637,7 @@ async fn handle_text_command(
                     tif,
                     order_type,
                     session_id,
-                    state
-                        .mark_oracle
-                        .mark_price_for(&state.instrument.symbol),
+                    state.mark_oracle.mark_price_for(&state.instrument.symbol),
                 ) {
                     Ok(o) => o,
                     Err(err) => {
@@ -2478,11 +2676,11 @@ async fn handle_text_command(
                         return Ok(());
                     }
                 }
-            let mark_px = state
-                .mark_oracle
-                .mark_price_for(&state.instrument.symbol)
-                .or(intent.price)
-                .unwrap_or(0) as f64;
+                let mark_px = state
+                    .mark_oracle
+                    .mark_price_for(&state.instrument.symbol)
+                    .or(intent.price)
+                    .unwrap_or(0) as f64;
                 let entry_px = intent.price.unwrap_or(mark_px as i64) as f64;
                 if let Err(reason) = state
                     .accounts
@@ -2761,10 +2959,24 @@ struct BacktestRequest {
     slippage_ticks: Option<i64>,
     #[serde(default)]
     rng_seed: Option<u64>,
+    #[serde(default)]
+    synthetic: bool,
 }
 
 fn default_data_mode() -> String {
     "bars".into()
+}
+
+fn dt_from_secs(ts: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc
+        .timestamp_opt(ts, 0)
+        .single()
+        .unwrap_or_else(|| {
+            chrono::Utc
+                .timestamp_opt(0, 0)
+                .single()
+                .expect("unix epoch present")
+        })
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2800,25 +3012,26 @@ async fn create_backtest(
             StatusCode::UNAUTHORIZED,
             Json(json!({"error":"unauthorized"})),
         )
-        .into_response();
+            .into_response();
     }
-    let cfg = match state.massive_cfg.clone() {
-        Some(cfg) => cfg,
-        None if cfg!(test) => MassiveConfig {
-            api_key: "test".into(),
-            rest_base_url: "http://localhost".into(),
-            ws_base_url: "ws://localhost".into(),
-            s3_access_key_id: "test".into(),
-            s3_secret_access_key: "test".into(),
-            s3_endpoint: "http://localhost".into(),
-            s3_bucket: "test".into(),
-        },
-        None => {
-            return (
-                StatusCode::FAILED_DEPENDENCY,
-                Json(json!({"error":"massive_config_missing"})),
-            )
-            .into_response()
+    #[derive(Clone)]
+    enum DataBackend {
+        Massive(MassiveConfig),
+        Synthetic,
+    }
+
+    let data_backend = if req.synthetic {
+        DataBackend::Synthetic
+    } else {
+        match state.massive_cfg.clone() {
+            Some(cfg) => DataBackend::Massive(cfg),
+            None => {
+                return (
+                    StatusCode::FAILED_DEPENDENCY,
+                    Json(json!({"error":"massive_config_missing"})),
+                )
+                    .into_response()
+            }
         }
     };
     let data_mode = match req.data_mode.to_ascii_lowercase().as_str() {
@@ -2837,7 +3050,11 @@ async fn create_backtest(
         .iter()
         .map(|s| {
             let wasm_bytes = match &s.wasm_base64 {
-                Some(b64) => Some(base64::decode(b64).map_err(|e| anyhow::anyhow!(e))?),
+                Some(b64) => Some(
+                    BASE64_STANDARD
+                        .decode(b64)
+                        .map_err(|e| anyhow::anyhow!(e))?,
+                ),
                 None => None,
             };
             Ok(BtStrategy {
@@ -2855,7 +3072,7 @@ async fn create_backtest(
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error":err.to_string()})),
             )
-            .into_response();
+                .into_response();
         }
     };
     let universe: Vec<BtInstrument> = req
@@ -2874,14 +3091,8 @@ async fn create_backtest(
     let spec = BacktestSpec {
         strategies,
         universe,
-        start: chrono::DateTime::<chrono::Utc>::from_utc(
-            chrono::NaiveDateTime::from_timestamp_opt(req.start, 0).unwrap_or_default(),
-            chrono::Utc,
-        ),
-        end: chrono::DateTime::<chrono::Utc>::from_utc(
-            chrono::NaiveDateTime::from_timestamp_opt(req.end, 0).unwrap_or_default(),
-            chrono::Utc,
-        ),
+        start: dt_from_secs(req.start),
+        end: dt_from_secs(req.end),
         data_mode,
         initial_capital: if req.initial_capital <= 0.0 {
             100_000.0
@@ -2900,66 +3111,23 @@ async fn create_backtest(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"error":err.to_string()})),
             )
-            .into_response();
+                .into_response();
         }
     };
     let job_id = job.id.clone();
+    let job_id_resp = job_id.clone();
     let jobs = state.backtest_jobs.clone();
     let cache = state.backtest_cache.clone();
+    let data_backend_cloned = data_backend.clone();
     tokio::spawn(async move {
         let _ = jobs
             .update_status(&job_id, BacktestStatus::Running, None)
             .await;
-        if cfg!(test) {
-            let ts = spec.start.timestamp_nanos_opt().unwrap_or(0) as u64;
-            let equity = vec![backtest::EquityPoint {
-                ts_ns: ts,
-                equity: spec.initial_capital,
-            }];
-            let leverage = vec![backtest::analytics::LeveragePoint {
-                ts_ns: ts,
-                gross_exposure: 0.0,
-                leverage: 0.0,
-            }];
-            let analytics =
-                backtest::analytics::compute_analytics(&equity, &leverage, &[], &HashMap::new(), spec.risk_free_rate);
-            let strategy_id = spec
-                .strategies
-                .get(0)
-                .map(|s| s.id.clone())
-                .unwrap_or_else(|| "synthetic".into());
-            let strategy_version = spec
-                .strategies
-                .get(0)
-                .map(|s| s.version.clone())
-                .unwrap_or_else(|| "test".into());
-            let path = cache.join(format!("{job_id}.json"));
-            let results = vec![backtest::StrategyResult {
-                id: strategy_id,
-                version: strategy_version,
-                trades: vec![],
-                equity_curve: equity.clone(),
-                return_series: analytics.return_series,
-                drawdowns: analytics.drawdown_series,
-                leverage,
-                metrics: analytics.metrics,
-                data_snapshot: vec![],
-                pnl_per_instrument: HashMap::new(),
-                rng_seed: spec.rng_seed,
-                engine_version: spec.engine_version.clone(),
-            }];
-            if let Ok(bytes) = serde_json::to_vec(&results) {
-                let _ = tokio::fs::write(&path, bytes).await;
-                let _ = jobs
-                    .store_result(&job_id, results[0].metrics.clone(), path.clone())
-                    .await;
-                let _ = jobs
-                    .update_status(&job_id, BacktestStatus::Completed, None)
-                    .await;
-            }
-            return;
-        }
-        match backtest::BacktestDataStore::new(&cfg, &cache).await {
+        let store_res = match &data_backend_cloned {
+            DataBackend::Massive(cfg) => backtest::BacktestDataStore::new(cfg, &cache).await,
+            DataBackend::Synthetic => Ok(backtest::BacktestDataStore::synthetic_from_spec(&spec)),
+        };
+        match store_res {
             Ok(store) => {
                 let runner = BacktestRunner::new(store);
                 match runner.run(spec.clone()).await {
@@ -3002,9 +3170,11 @@ async fn create_backtest(
 
     (
         StatusCode::ACCEPTED,
-        Json(BacktestSubmitResponse { backtest_id: job_id }),
+        Json(BacktestSubmitResponse {
+            backtest_id: job_id_resp,
+        }),
     )
-    .into_response()
+        .into_response()
 }
 
 async fn get_backtest(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
@@ -3018,7 +3188,7 @@ async fn get_backtest(State(state): State<AppState>, Path(id): Path<String>) -> 
                 error: job.error,
             }),
         )
-        .into_response()
+            .into_response()
     } else {
         (StatusCode::NOT_FOUND, Json(json!({"error":"not_found"}))).into_response()
     }
@@ -3036,14 +3206,14 @@ async fn get_backtest_result(
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"not_ready","status":job.status})),
         )
-        .into_response();
+            .into_response();
     }
     let Some(path) = job.result_path.clone() else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error":"missing_result"})),
         )
-        .into_response();
+            .into_response();
     };
     match tokio::fs::read(&path).await {
         Ok(bytes) => {
@@ -3059,18 +3229,18 @@ async fn get_backtest_result(
                     error: None,
                 }),
             )
-            .into_response()
+                .into_response()
         }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error":err.to_string()})),
         )
-        .into_response(),
+            .into_response(),
     }
 }
 
 #[cfg(test)]
-mod tests {
+mod account_tests {
     use super::*;
     use axum::{
         body::{to_bytes, Body},
@@ -3078,9 +3248,22 @@ mod tests {
     };
     use chrono::Utc;
     use serde_json::json;
-    use shared_book::BookSnapshot;
+    use shared_book::{BookDelta, BookSnapshot};
     use std::time::Duration;
+    use tokio::time::sleep;
     use tower::util::ServiceExt;
+
+    const BODY_LIMIT: usize = 1 << 20;
+
+    fn spawn_matcher(
+        symbol: &str,
+    ) -> (
+        matcher::MatcherHandle,
+        mpsc::Receiver<BookDelta>,
+        mpsc::Receiver<ExecEvent>,
+    ) {
+        matcher::spawn(symbol.to_string())
+    }
 
     async fn setup_test_app(api_key: &str, order_limit: u32) -> Router {
         let (matcher, mut delta_rx, exec_rx) = spawn_matcher("TEST");
@@ -3095,7 +3278,26 @@ mod tests {
         };
         let order_service = OrderService::new(matcher.clone(), instrument.risk.clone());
         let mark_oracle = Arc::new(MarkOracle::default());
-        let accounts = AccountStore::new(1_000, 500, &[instrument.symbol.clone()]);
+        let accounts = AccountStore::new(1_000, 500, std::slice::from_ref(&instrument.symbol));
+        let instrument_id = InstrumentId(1);
+        let vol_provider = SharedVolProvider::new(RealizedVolConfig::default());
+        let rate_provider = EnvRateProvider {
+            risk_free: 0.0,
+            carry: 0.0,
+        };
+        let perp_index = Arc::new(PerpetualAmericanIndexEngine {
+            pricer: PerpetualAmericanPricer,
+            vol_provider: vol_provider.clone(),
+            rate_provider,
+            ccy: "USD".to_string(),
+        });
+        {
+            let mut guard = accounts.accounts.lock().await;
+            guard.insert(1, Account::default());
+            if let Some(acct) = guard.get_mut(&1) {
+                acct.cash = 1_000_000.0;
+            }
+        }
 
         // keep matcher fanout channels drained for test stability
         tokio::spawn(async move { while delta_rx.recv().await.is_some() {} });
@@ -3117,9 +3319,11 @@ mod tests {
             });
         }
 
-        let bt_jobs: BacktestStore = Arc::new(SledBacktestJobStore::open(Path::new("data/backtests-test.db")).unwrap());
-        let bt_cache = PathBuf::from("data/backtests-test");
+        let bt_root = std::env::temp_dir().join(format!("backtests-test-{}", Uuid::new_v4()));
+        let bt_db_path = bt_root.join("backtests.db");
+        let bt_cache = bt_root.join("cache");
         let _ = std::fs::create_dir_all(&bt_cache);
+        let bt_jobs: BacktestStore = Arc::new(SledBacktestJobStore::open(&bt_db_path).unwrap());
 
         let state = AppState {
             full_tx,
@@ -3134,8 +3338,10 @@ mod tests {
             mark_oracle,
             accounts,
             instrument,
+            instrument_id,
+            vol_provider,
+            perp_index,
             order_limiter: RateLimiter::new(order_limit, Duration::from_secs(1)),
-            auth_limiter: RateLimiter::new(order_limit, Duration::from_secs(1)),
             backtest_jobs: bt_jobs,
             backtest_cache: bt_cache,
             massive_cfg: None,
@@ -3225,29 +3431,29 @@ mod tests {
             "end": start + 60,
             "data_mode": "bars",
             "initial_capital": 10000.0,
-            "rng_seed": 42
+            "rng_seed": 42,
+            "synthetic": true
         });
         let submit_res = post_json(&app, "/v1/backtests", api_key, payload).await;
         assert_eq!(submit_res.status(), StatusCode::ACCEPTED);
-        let submit_body = to_bytes(submit_res.into_body()).await.unwrap();
+        let submit_body = to_bytes(submit_res.into_body(), BODY_LIMIT).await.unwrap();
         let submit: BacktestSubmitResponse = serde_json::from_slice(&submit_body).unwrap();
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let status_res = get_with_key(&app, &format!("/v1/backtests/{}", submit.backtest_id), api_key).await;
-        assert_eq!(status_res.status(), StatusCode::OK);
-        let status_body: BacktestStatusResponse =
-            serde_json::from_slice(&to_bytes(status_res.into_body()).await.unwrap()).unwrap();
+        let status_body = wait_for_backtest_complete(&app, &submit.backtest_id, api_key).await;
         assert_eq!(status_body.id, submit.backtest_id);
         assert_eq!(status_body.status, BacktestStatus::Completed);
         assert!(status_body.summary.is_some());
 
-        let results_res =
-            get_with_key(&app, &format!("/v1/backtests/{}/results", submit.backtest_id), api_key)
-                .await;
+        let results_res = get_with_key(
+            &app,
+            &format!("/v1/backtests/{}/results", submit.backtest_id),
+            api_key,
+        )
+        .await;
         assert_eq!(results_res.status(), StatusCode::OK);
         let results_body: BacktestResultResponse =
-            serde_json::from_slice(&to_bytes(results_res.into_body()).await.unwrap()).unwrap();
+            serde_json::from_slice(&to_bytes(results_res.into_body(), BODY_LIMIT).await.unwrap())
+                .unwrap();
         assert_eq!(results_body.rng_seed, Some(42));
         let payload = results_body.results.expect("results payload");
         assert!(payload[0]["equity_curve"]
@@ -3256,6 +3462,28 @@ mod tests {
             .unwrap_or(false));
         assert!(payload[0]["return_series"].is_array());
         assert!(payload[0]["metrics"]["max_drawdown"].is_number());
+    }
+
+    async fn wait_for_backtest_complete(
+        app: &Router,
+        id: &str,
+        api_key: &str,
+    ) -> BacktestStatusResponse {
+        let mut attempts = 0;
+        loop {
+            let status_res = get_with_key(app, &format!("/v1/backtests/{id}"), api_key).await;
+            assert_eq!(status_res.status(), StatusCode::OK);
+            let status_body: BacktestStatusResponse = serde_json::from_slice(
+                &to_bytes(status_res.into_body(), BODY_LIMIT).await.unwrap(),
+            )
+            .unwrap();
+            if status_body.status == BacktestStatus::Completed {
+                return status_body;
+            }
+            attempts += 1;
+            assert!(attempts <= 20, "backtest did not complete in time");
+            sleep(Duration::from_millis(25)).await;
+        }
     }
 
     #[tokio::test]
@@ -3267,7 +3495,8 @@ mod tests {
             "strategies":[{"id":"s1","version":"v1","wasm_base64":"!!!"}],
             "universe":[{"symbol":"A","tick_size":1,"qty_step":1,"im_bps":100,"mm_bps":100}],
             "start": now,
-            "end": now + 60
+            "end": now + 60,
+            "synthetic": true
         });
         let submit_res = post_json(&app, "/v1/backtests", api_key, payload).await;
         assert_eq!(submit_res.status(), StatusCode::BAD_REQUEST);
@@ -3317,7 +3546,7 @@ mod tests {
 
         let res = get_with_key(&app, "/api/book?depth=1", api_key).await;
         assert_eq!(res.status(), StatusCode::OK);
-        let bytes = to_bytes(res.into_body()).await.unwrap();
+        let bytes = to_bytes(res.into_body(), BODY_LIMIT).await.unwrap();
         let snap: BookSnapshot = serde_json::from_slice(&bytes).unwrap();
         assert!(snap.bids.len() <= 1);
         assert!(snap.asks.len() <= 1);
@@ -3336,7 +3565,7 @@ mod tests {
         )
         .await;
         assert_eq!(submit.status(), StatusCode::OK);
-        let submit_body = to_bytes(submit.into_body()).await.unwrap();
+        let submit_body = to_bytes(submit.into_body(), BODY_LIMIT).await.unwrap();
         let submit_resp: SubmitApiResponse = serde_json::from_slice(&submit_body).unwrap();
         assert!(submit_resp.ack.accepted);
         let order_id = submit_resp.ack.order_id;
@@ -3383,7 +3612,7 @@ mod tests {
         )
         .await;
         assert_eq!(ask.status(), StatusCode::OK);
-        let bytes = to_bytes(ask.into_body()).await.unwrap();
+        let bytes = to_bytes(ask.into_body(), BODY_LIMIT).await.unwrap();
         let resp: SubmitApiResponse = serde_json::from_slice(&bytes).unwrap();
         assert!(!resp.execs.is_empty());
         assert!(resp.execs[0].seq > 0);
@@ -3394,6 +3623,7 @@ mod tests {
         let exec = ExecEvent {
             order_id: 42,
             client_id: 7,
+            trader: 1,
             side: Side::Bid,
             order_type: OrderType::Limit,
             tif: Tif::Gtc,
@@ -3538,15 +3768,15 @@ fn apply_position(pos: &mut Position, exec: &ExecEvent) {
     if pos.qty == 0 || pos.qty.signum() == qty_signed.signum() {
         let total_qty = (pos.qty.abs() + qty_signed.abs()) as f64;
         pos.avg_px = if total_qty > 0.0 {
-            ((pos.avg_px * (pos.qty.abs() as f64)) + (exec.price as f64 * (qty_signed.abs() as f64)))
+            ((pos.avg_px * (pos.qty.abs() as f64))
+                + (exec.price as f64 * (qty_signed.abs() as f64)))
                 / total_qty
         } else {
             exec.price as f64
         };
     } else {
         let closing = qty_signed.abs().min(pos.qty.abs()) as f64;
-        let pnl =
-            (exec.price as f64 - pos.avg_px) * closing * (pos.qty.signum() as f64);
+        let pnl = (exec.price as f64 - pos.avg_px) * closing * (pos.qty.signum() as f64);
         pos.realized += pnl;
     }
     pos.qty = pos.qty.saturating_add(qty_signed);
@@ -3556,4 +3786,76 @@ fn apply_position(pos: &mut Position, exec: &ExecEvent) {
         pos.avg_px = exec.price as f64;
     }
     pos.last_mark = Some(exec.price as f64);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn funding_cashflows_conserve() {
+        let accounts = AccountStore::new(1000, 500, &[String::from("SYM")]);
+        {
+            let mut guard = accounts.accounts.lock().await;
+            let long_pos = Position {
+                qty: 10,
+                avg_px: 100.0,
+                ..Position::default()
+            };
+            guard.insert(
+                1,
+                Account {
+                    cash: 0.0,
+                    positions: [("SYM".to_string(), long_pos)].into_iter().collect(),
+                },
+            );
+            let short_pos = Position {
+                qty: -10,
+                avg_px: 100.0,
+                ..Position::default()
+            };
+            guard.insert(
+                2,
+                Account {
+                    cash: 0.0,
+                    positions: [("SYM".to_string(), short_pos)].into_iter().collect(),
+                },
+            );
+        }
+        let (applied, net) = accounts.apply_funding("SYM", 100.0, 100.0).await;
+        assert_eq!(applied, 2);
+        assert!(net.abs() < 1e-6);
+        let guard = accounts.accounts.lock().await;
+        let long_cash = guard.get(&1).unwrap().cash;
+        let short_cash = guard.get(&2).unwrap().cash;
+        assert!((long_cash + short_cash).abs() < 1e-6);
+        assert!(long_cash < 0.0 && short_cash > 0.0);
+    }
+
+    #[tokio::test]
+    async fn aggregate_snapshot_includes_locked_and_free() {
+        let accounts = AccountStore::new(1000, 500, &[String::from("SYM")]);
+        {
+            let mut guard = accounts.accounts.lock().await;
+            let pos = Position {
+                qty: 10,
+                avg_px: 100.0,
+                ..Position::default()
+            };
+            guard.insert(
+                1,
+                Account {
+                    cash: 200.0,
+                    positions: [("SYM".to_string(), pos)].into_iter().collect(),
+                },
+            );
+        }
+        let mut marks = HashMap::new();
+        marks.insert("SYM".to_string(), 100.0);
+        let agg = accounts.aggregate_snapshot(&marks).await;
+        assert!((agg.total_notional - 1000.0).abs() < 1e-6);
+        assert!((agg.locked_margin - 100.0).abs() < 1e-6);
+        assert!((agg.maintenance_margin - 50.0).abs() < 1e-6);
+        assert!(agg.free_margin > 0.0);
+    }
 }

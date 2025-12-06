@@ -12,7 +12,11 @@ use axum::{
 use chrono::{DateTime, Utc};
 use ethers::prelude::*;
 use futures::{SinkExt, StreamExt};
-use marketdata::{spawn_marketdata, MarketdataConfig, MarketdataMode, MassiveConfig};
+use marketdata::{
+    spawn_marketdata, DailyOpenCloseParams, GroupedAggsParams, HistoricalAggsParams,
+    MarketdataConfig, MarketdataMode, MassiveConfig, MassiveRestClient,
+    ReferenceTickerDetailsRequest, ReferenceTickerTypesRequest, ReferenceTickersRequest, RestError,
+};
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use prometheus::{register_int_counter_vec, Encoder, IntCounterVec, TextEncoder};
@@ -36,6 +40,12 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 const PRICE_SCALE: f64 = 1e8;
+
+fn respond_with(status: StatusCode, body: impl IntoResponse) -> axum::response::Response {
+    let mut resp = body.into_response();
+    *resp.status_mut() = status;
+    resp
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RiskError {
@@ -215,8 +225,12 @@ async fn main() -> Result<()> {
             .unwrap_or(5),
     ));
 
+    let massive_cfg = MassiveConfig::from_env().ok();
+    let massive_rest = massive_cfg
+        .as_ref()
+        .and_then(|cfg| MassiveRestClient::new(cfg).ok());
+
     let state = Arc::new(AppState {
-        cfg: cfg.clone(),
         db: db.clone(),
         matching: matching.clone(),
         chain,
@@ -226,10 +240,10 @@ async fn main() -> Result<()> {
         funding_tx: funding_tx.clone(),
         funding_state: funding_state.clone(),
         liquidation_tx: liquidation_tx.clone(),
-        insurance_fund: insurance_fund.clone(),
         book_tx,
         trade_tx,
         user_tx,
+        massive_rest,
     });
 
     let app = build_router(state.clone());
@@ -242,7 +256,6 @@ async fn main() -> Result<()> {
 
 #[derive(Clone)]
 struct AppState {
-    cfg: Config,
     db: Database,
     matching: MatchingEngine,
     chain: ChainConnector,
@@ -252,10 +265,10 @@ struct AppState {
     funding_tx: broadcast::Sender<FundingBroadcast>,
     funding_state: FundingState,
     liquidation_tx: broadcast::Sender<LiquidationEvent>,
-    insurance_fund: Arc<RwLock<i128>>,
     book_tx: broadcast::Sender<BookBroadcast>,
     trade_tx: broadcast::Sender<TradeBroadcast>,
     user_tx: broadcast::Sender<UserEvent>,
+    massive_rest: Option<MassiveRestClient>,
 }
 
 static FUNDING_RUNS: Lazy<IntCounterVec> = Lazy::new(|| {
@@ -306,6 +319,25 @@ fn build_router(state: Arc<AppState>) -> Router {
             get(list_api_keys).post(create_api_key_authed),
         )
         .route("/v1/account/api-keys/:id", delete(delete_api_key))
+        .route("/v1/massive/reference/tickers", get(massive_reference_tickers))
+        .route(
+            "/v1/massive/reference/tickers/:ticker",
+            get(massive_reference_ticker_details),
+        )
+        .route(
+            "/v1/massive/reference/tickers/types",
+            get(massive_reference_ticker_types),
+        )
+        .route("/v1/massive/related/:ticker", get(massive_related_tickers))
+        .route(
+            "/v1/massive/aggs/:ticker/range/:multiplier/:timespan/:from/:to",
+            get(massive_historical_aggs),
+        )
+        .route("/v1/massive/grouped/:date", get(massive_grouped_aggs))
+        .route(
+            "/v1/massive/open-close/:ticker/:date",
+            get(massive_daily_open_close),
+        )
         .route("/ws", get(ws_handler))
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics_handler))
@@ -334,7 +366,6 @@ struct Config {
     database_url: String,
     rpc_url: String,
     http_bind: SocketAddr,
-    ws_bind: SocketAddr,
     options_desk: Address,
     vault: Address,
     relayer_key: Wallet<k256::ecdsa::SigningKey>,
@@ -352,10 +383,6 @@ impl Config {
             .unwrap_or_else(|_| "0.0.0.0:8080".into())
             .parse()
             .context("invalid HTTP_BIND")?;
-        let ws_bind = std::env::var("WS_BIND")
-            .unwrap_or_else(|_| "0.0.0.0:8081".into())
-            .parse()
-            .context("invalid WS_BIND")?;
         let options_desk = Address::from_str(
             &std::env::var("OPTIONS_DESK").context("OPTIONS_DESK missing (contract address)")?,
         )?;
@@ -385,7 +412,6 @@ impl Config {
             database_url,
             rpc_url,
             http_bind,
-            ws_bind,
             options_desk,
             vault,
             relayer_key: wallet,
@@ -405,14 +431,7 @@ enum Side {
     Sell,
 }
 
-impl Side {
-    fn opposite(&self) -> Side {
-        match self {
-            Side::Buy => Side::Sell,
-            Side::Sell => Side::Buy,
-        }
-    }
-}
+impl Side {}
 
 impl fmt::Display for Side {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -695,7 +714,7 @@ fn trade_to_fill_view(trade: &Trade) -> FillView {
         id: trade.id,
         order_id: trade.taker_order_id,
         option_id: trade.option_id.clone(),
-        side: from_side(trade.taker_side.clone()),
+        side: from_side(trade.taker_side),
         price: price_to_f64(trade.price_x8),
         size: trade.size as f64,
         timestamp: trade.timestamp,
@@ -737,7 +756,6 @@ struct UserEvent {
 #[derive(Debug, Clone)]
 struct AuthContext {
     user_id: i64,
-    key: ApiKey,
 }
 
 async fn authenticate(db: &Database, headers: &HeaderMap) -> Result<AuthContext, StatusCode> {
@@ -752,7 +770,6 @@ async fn authenticate(db: &Database, headers: &HeaderMap) -> Result<AuthContext,
     match db.fetch_api_key(key, secret).await {
         Ok(api_key) => Ok(AuthContext {
             user_id: api_key.user_id,
-            key: api_key,
         }),
         Err(_) => Err(StatusCode::UNAUTHORIZED),
     }
@@ -1518,7 +1535,7 @@ impl MatchingEngine {
                         }
                         None => break,
                     },
-                    Side::Sell => match matching_side.iter_mut().rev().next() {
+                    Side::Sell => match matching_side.iter_mut().next_back() {
                         Some((price, queue)) => {
                             if order.order_type == OrderType::Limit && *price < order.price_x8 {
                                 break;
@@ -1602,7 +1619,7 @@ impl MatchingEngine {
 
             order.remaining_size = remaining;
             order.status = match remaining {
-                r if r == 0 => OrderStatus::Filled,
+                0 => OrderStatus::Filled,
                 r if r < order.size => OrderStatus::PartiallyFilled,
                 _ => match order.time_in_force {
                     TimeInForce::Ioc | TimeInForce::Fok => OrderStatus::Canceled,
@@ -1890,10 +1907,6 @@ impl Default for InstrumentRegistry {
 }
 
 impl InstrumentRegistry {
-    fn upsert(&mut self, spec: InstrumentSpec) {
-        self.specs.insert(spec.symbol.clone(), spec);
-    }
-
     fn get(&self, symbol: &str) -> Option<InstrumentSpec> {
         if let Some(spec) = self.specs.get(symbol) {
             return Some(spec.clone());
@@ -2570,7 +2583,6 @@ impl RiskEngine {
 
 #[derive(Clone)]
 struct ChainConnector {
-    provider: Provider<Http>,
     desk: OptionsDesk<SignerMiddleware<Provider<Http>, Wallet<k256::ecdsa::SigningKey>>>,
     vault: CollateralVault<SignerMiddleware<Provider<Http>, Wallet<k256::ecdsa::SigningKey>>>,
     db: Database,
@@ -2592,7 +2604,6 @@ impl ChainConnector {
         let desk = OptionsDesk::new(cfg.options_desk, signer.clone());
         let vault = CollateralVault::new(cfg.vault, signer.clone());
         Ok(Self {
-            provider,
             desk,
             vault,
             db,
@@ -2621,14 +2632,11 @@ impl ChainConnector {
                             let series = Series {
                                 option_id: filter.series_id.to_string(),
                                 underlying_symbol: format!("{:?}", filter.asset),
-                                expiry: DateTime::<Utc>::from_utc(
-                                    chrono::NaiveDateTime::from_timestamp_opt(
-                                        filter.expiry as i64,
-                                        0,
-                                    )
-                                    .unwrap(),
-                                    Utc,
-                                ),
+                                expiry: DateTime::<Utc>::from_timestamp(filter.expiry as i64, 0)
+                                    .unwrap_or_else(|| {
+                                        DateTime::<Utc>::from_timestamp(0, 0)
+                                            .expect("unix epoch timestamp is valid")
+                                    }),
                                 strike_x8: (strike_x18 / 10i128.pow(10)) as i64,
                                 is_call: filter.is_call,
                                 status: "active".into(),
@@ -2685,38 +2693,41 @@ impl ChainConnector {
         let db = self.db.clone();
         tokio::spawn(async move {
             while let Some(action) = rx.recv().await {
-                if let OnchainAction::Trade(trade) = action {
-                    let size_delta = if trade.taker_side == Side::Buy {
-                        trade.size as i128
-                    } else {
-                        -(trade.size as i128)
-                    };
-                    let trader_addr = match db.get_wallet(trade.taker_user_id).await {
-                        Ok(w) => match w.parse::<Address>() {
-                            Ok(a) => a,
-                            Err(_) => {
-                                warn!("invalid wallet for user {}", trade.taker_user_id);
+                match action {
+                    OnchainAction::Trade(trade) => {
+                        let size_delta = if trade.taker_side == Side::Buy {
+                            trade.size as i128
+                        } else {
+                            -(trade.size as i128)
+                        };
+                        let trader_addr = match db.get_wallet(trade.taker_user_id).await {
+                            Ok(w) => match w.parse::<Address>() {
+                                Ok(a) => a,
+                                Err(_) => {
+                                    warn!("invalid wallet for user {}", trade.taker_user_id);
+                                    continue;
+                                }
+                            },
+                            Err(err) => {
+                                warn!("wallet lookup failed: {err}");
                                 continue;
                             }
-                        },
-                        Err(err) => {
-                            warn!("wallet lookup failed: {err}");
-                            continue;
+                        };
+                        if let Err(err) = desk
+                            .trade(
+                                trader_addr,
+                                U256::from_dec_str(&trade.option_id)
+                                    .unwrap_or_else(|_| U256::from(0)),
+                                I256::from_dec_str(&size_delta.to_string())
+                                    .unwrap_or_else(|_| I256::from(0)),
+                                U256::from(trade.price_x8 as u128),
+                                false,
+                            )
+                            .send()
+                            .await
+                        {
+                            warn!("onchain trade submit failed: {err}");
                         }
-                    };
-                    if let Err(err) = desk
-                        .trade(
-                            trader_addr,
-                            U256::from_dec_str(&trade.option_id).unwrap_or_else(|_| U256::from(0)),
-                            I256::from_dec_str(&size_delta.to_string())
-                                .unwrap_or_else(|_| I256::from(0)),
-                            U256::from(trade.price_x8 as u128),
-                            false,
-                        )
-                        .send()
-                        .await
-                    {
-                        warn!("onchain trade submit failed: {err}");
                     }
                 }
             }
@@ -2790,7 +2801,7 @@ async fn create_api_key(
         .permissions
         .unwrap_or_else(|| vec!["read".into(), "trade".into()]);
     match do_create_api_key(&state, &req.wallet_address, req.label.as_deref(), perms).await {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(resp) => respond_with(StatusCode::OK, Json(resp)),
         Err(err) => {
             error!("api key create failed: {err}");
             (
@@ -2871,7 +2882,7 @@ async fn list_markets(Extension(state): Extension<Arc<AppState>>) -> impl IntoRe
                     last,
                 });
             }
-            (StatusCode::OK, Json(out)).into_response()
+            respond_with(StatusCode::OK, Json(out))
         }
         Err(err) => {
             error!("list markets failed: {err}");
@@ -2954,6 +2965,61 @@ struct OrdersQuery {
     limit: Option<i64>,
 }
 
+#[derive(Deserialize, Default)]
+struct ReferenceTickersHttpQuery {
+    ticker: Option<String>,
+    #[serde(rename = "type")]
+    ticker_type: Option<String>,
+    market: Option<String>,
+    exchange: Option<String>,
+    cusip: Option<String>,
+    cik: Option<String>,
+    date: Option<String>,
+    search: Option<String>,
+    active: Option<bool>,
+    #[serde(rename = "ticker.gte")]
+    ticker_gte: Option<String>,
+    #[serde(rename = "ticker.gt")]
+    ticker_gt: Option<String>,
+    #[serde(rename = "ticker.lte")]
+    ticker_lte: Option<String>,
+    #[serde(rename = "ticker.lt")]
+    ticker_lt: Option<String>,
+    order: Option<String>,
+    limit: Option<u32>,
+    sort: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct TickerDetailsHttpQuery {
+    date: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct TickerTypesHttpQuery {
+    asset_class: Option<String>,
+    locale: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct HistoricalAggsHttpQuery {
+    adjusted: Option<bool>,
+    sort: Option<String>,
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+struct GroupedAggsHttpQuery {
+    adjusted: Option<bool>,
+    #[serde(rename = "include_otc")]
+    include_otc: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct DailyOpenCloseHttpQuery {
+    adjusted: Option<bool>,
+}
+
 async fn list_trades(
     Extension(state): Extension<Arc<AppState>>,
     Query(q): Query<TradesQuery>,
@@ -2982,7 +3048,7 @@ async fn list_trades(
                     ts: t.timestamp,
                 })
                 .collect();
-            (StatusCode::OK, Json(mapped)).into_response()
+            respond_with(StatusCode::OK, Json(mapped))
         }
         Err(err) => {
             error!("list trades failed: {err}");
@@ -3012,7 +3078,7 @@ async fn list_orders(
     };
     let limit = q.limit.unwrap_or(200).min(500);
     match state.db.list_orders(auth.user_id, limit).await {
-        Ok(orders) => (StatusCode::OK, Json(orders)).into_response(),
+        Ok(orders) => respond_with(StatusCode::OK, Json(orders)),
         Err(err) => {
             error!("list orders failed: {err}");
             (
@@ -3171,7 +3237,7 @@ async fn place_order(
             Json(PlaceOrderResp {
                 order_id,
                 status: match fills.iter().map(|f| f.size).sum::<i64>() {
-                    s if s == 0 => OrderStatus::Open,
+                    0 => OrderStatus::Open,
                     s if s >= size => OrderStatus::Filled,
                     _ => OrderStatus::PartiallyFilled,
                 },
@@ -3226,7 +3292,7 @@ async fn cancel_order(
     };
     if let Some(order) = open_orders.into_iter().find(|o| o.id == id) {
         match state.matching.cancel(&order.option_id, order.id).await {
-            Ok(ack) => (StatusCode::OK, Json(ack)).into_response(),
+            Ok(ack) => respond_with(StatusCode::OK, Json(ack)),
             Err(err) => (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error": format!("{err}")})),
@@ -3234,7 +3300,7 @@ async fn cancel_order(
                 .into_response(),
         }
     } else {
-        (StatusCode::NOT_FOUND, Json(json!({"error":"not_found"}))).into_response()
+        respond_with(StatusCode::NOT_FOUND, Json(json!({"error":"not_found"})))
     }
 }
 
@@ -3255,7 +3321,7 @@ async fn list_open_orders(
     match state.db.list_open_orders(auth.user_id).await {
         Ok(orders) => {
             let mapped: Vec<OrderView> = orders.into_iter().map(|o| order_to_view(&o)).collect();
-            (StatusCode::OK, Json(mapped)).into_response()
+            respond_with(StatusCode::OK, Json(mapped))
         }
         Err(err) => {
             error!("list open failed: {err}");
@@ -3312,7 +3378,7 @@ async fn cancel_all_orders(
             Err(err) => warn!("cancel failed for {}: {err}", order.id),
         }
     }
-    (StatusCode::OK, Json(json!({ "cancelled": cancelled }))).into_response()
+    respond_with(StatusCode::OK, Json(json!({ "cancelled": cancelled })))
 }
 
 async fn list_fills(
@@ -3332,7 +3398,7 @@ async fn list_fills(
     match state.db.list_trades_for_user(auth.user_id, 200).await {
         Ok(trades) => {
             let fills: Vec<FillView> = trades.iter().map(trade_to_fill_view).collect();
-            (StatusCode::OK, Json(fills)).into_response()
+            respond_with(StatusCode::OK, Json(fills))
         }
         Err(err) => {
             error!("list fills failed: {err}");
@@ -3459,7 +3525,7 @@ async fn account_balances(
     match state.chain.margin_balance(auth.user_id).await {
         Ok(bal) => {
             let _ = state.db.upsert_balance(auth.user_id, bal).await;
-            (StatusCode::OK, Json(json!({"equity_x8": bal}))).into_response()
+    respond_with(StatusCode::OK, Json(json!({"equity_x8": bal})))
         }
         Err(err) => {
             warn!("balance fetch failed, falling back to cache: {err}");
@@ -3495,7 +3561,7 @@ async fn account_positions(
     };
     let series = state.db.list_series().await.unwrap_or_default();
     let (positions, _) = build_positions(&state, auth.user_id, &series).await;
-    (StatusCode::OK, Json(positions)).into_response()
+    respond_with(StatusCode::OK, Json(positions))
 }
 
 async fn account_margin(
@@ -3528,7 +3594,7 @@ async fn account_margin(
             }
         }
     }
-    (StatusCode::OK, Json(json!({"equity_x8": equity, "initial_requirement_x8": init_req, "maintenance_requirement_x8": init_req}))).into_response()
+    respond_with(StatusCode::OK, Json(json!({"equity_x8": equity, "initial_requirement_x8": init_req, "maintenance_requirement_x8": init_req})))
 }
 
 #[derive(Deserialize)]
@@ -3701,7 +3767,7 @@ async fn list_api_keys(
                     created_at: k.created_at,
                 })
                 .collect();
-            (StatusCode::OK, Json(items)).into_response()
+            respond_with(StatusCode::OK, Json(items))
         }
         Err(err) => {
             error!("list api keys failed: {err}");
@@ -3732,7 +3798,7 @@ async fn delete_api_key(
     match state.db.delete_api_key(auth.user_id, id).await {
         Ok(_) => {
             info!(user_id = auth.user_id, key_id = id, "api key deleted");
-            (StatusCode::OK, Json(json!({"ok":true}))).into_response()
+            respond_with(StatusCode::OK, Json(json!({"ok":true})))
         }
         Err(err) => {
             error!("delete api key failed: {err}");
@@ -3745,12 +3811,195 @@ async fn delete_api_key(
     }
 }
 
+fn massive_client(state: &AppState) -> Result<MassiveRestClient, axum::response::Response> {
+    state
+        .massive_rest
+        .clone()
+        .ok_or_else(|| {
+            respond_with(
+                StatusCode::FAILED_DEPENDENCY,
+                Json(json!({"error": "massive_config_missing"})),
+            )
+        })
+}
+
+fn rest_error_response(err: RestError) -> axum::response::Response {
+    match err {
+        RestError::HttpStatus { status, message } => {
+            let status = StatusCode::from_u16(status.as_u16())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            respond_with(status, Json(json!({"error": message})))
+        }
+        RestError::RateLimited { retry_after } => {
+            let mut resp = respond_with(
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error": "rate_limited", "retry_after_secs": retry_after.map(|d| d.as_secs())})),
+            );
+            if let Some(ra) = retry_after {
+                if let Ok(val) = HeaderValue::from_str(&ra.as_secs().to_string()) {
+                    resp.headers_mut()
+                        .insert(axum::http::header::RETRY_AFTER, val);
+                }
+            }
+            resp
+        }
+        RestError::Transport(e) => respond_with(
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "transport", "detail": e.to_string()})),
+        ),
+        RestError::Decode(e) => respond_with(
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "decode_failed", "detail": e.to_string()})),
+        ),
+    }
+}
+
+async fn massive_reference_tickers(
+    Extension(state): Extension<Arc<AppState>>,
+    Query(q): Query<ReferenceTickersHttpQuery>,
+) -> impl IntoResponse {
+    let client = match massive_client(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let req = ReferenceTickersRequest {
+        ticker: q.ticker,
+        ticker_type: q.ticker_type,
+        market: q.market,
+        exchange: q.exchange,
+        cusip: q.cusip,
+        cik: q.cik,
+        date: q.date,
+        search: q.search,
+        active: q.active,
+        ticker_gte: q.ticker_gte,
+        ticker_gt: q.ticker_gt,
+        ticker_lte: q.ticker_lte,
+        ticker_lt: q.ticker_lt,
+        order: q.order,
+        limit: q.limit,
+        sort: q.sort,
+    };
+    match client.reference_tickers(req).await {
+        Ok(resp) => respond_with(StatusCode::OK, Json(resp)),
+        Err(err) => rest_error_response(err),
+    }
+}
+
+async fn massive_reference_ticker_details(
+    Path(ticker): Path<String>,
+    Extension(state): Extension<Arc<AppState>>,
+    Query(q): Query<TickerDetailsHttpQuery>,
+) -> impl IntoResponse {
+    let client = match massive_client(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let req = ReferenceTickerDetailsRequest { date: q.date };
+    match client.reference_ticker_details(&ticker, req).await {
+        Ok(resp) => respond_with(StatusCode::OK, Json(resp)),
+        Err(err) => rest_error_response(err),
+    }
+}
+
+async fn massive_reference_ticker_types(
+    Extension(state): Extension<Arc<AppState>>,
+    Query(q): Query<TickerTypesHttpQuery>,
+) -> impl IntoResponse {
+    let client = match massive_client(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let req = ReferenceTickerTypesRequest {
+        asset_class: q.asset_class,
+        locale: q.locale,
+    };
+    match client.reference_ticker_types(req).await {
+        Ok(resp) => respond_with(StatusCode::OK, Json(resp)),
+        Err(err) => rest_error_response(err),
+    }
+}
+
+async fn massive_related_tickers(
+    Path(ticker): Path<String>,
+    Extension(state): Extension<Arc<AppState>>,
+) -> impl IntoResponse {
+    let client = match massive_client(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match client.related_tickers(&ticker).await {
+        Ok(resp) => respond_with(StatusCode::OK, Json(resp)),
+        Err(err) => rest_error_response(err),
+    }
+}
+
+async fn massive_historical_aggs(
+    Path((ticker, multiplier, timespan, from, to)): Path<(String, u32, String, String, String)>,
+    Extension(state): Extension<Arc<AppState>>,
+    Query(q): Query<HistoricalAggsHttpQuery>,
+) -> impl IntoResponse {
+    let client = match massive_client(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let params = HistoricalAggsParams {
+        adjusted: q.adjusted,
+        sort: q.sort,
+        limit: q.limit,
+    };
+    match client
+        .historical_aggs_with(&ticker, multiplier, &timespan, &from, &to, params)
+        .await
+    {
+        Ok(resp) => respond_with(StatusCode::OK, Json(resp)),
+        Err(err) => rest_error_response(err),
+    }
+}
+
+async fn massive_grouped_aggs(
+    Path(date): Path<String>,
+    Extension(state): Extension<Arc<AppState>>,
+    Query(q): Query<GroupedAggsHttpQuery>,
+) -> impl IntoResponse {
+    let client = match massive_client(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let params = GroupedAggsParams {
+        adjusted: q.adjusted,
+        include_otc: q.include_otc,
+    };
+    match client.grouped_aggs_with(&date, params).await {
+        Ok(resp) => respond_with(StatusCode::OK, Json(resp)),
+        Err(err) => rest_error_response(err),
+    }
+}
+
+async fn massive_daily_open_close(
+    Path((ticker, date)): Path<(String, String)>,
+    Extension(state): Extension<Arc<AppState>>,
+    Query(q): Query<DailyOpenCloseHttpQuery>,
+) -> impl IntoResponse {
+    let client = match massive_client(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let params = DailyOpenCloseParams {
+        adjusted: q.adjusted,
+    };
+    match client.daily_open_close(&ticker, &date, params).await {
+        Ok(resp) => respond_with(StatusCode::OK, Json(resp)),
+        Err(err) => rest_error_response(err),
+    }
+}
+
 async fn healthz(Extension(state): Extension<Arc<AppState>>) -> impl IntoResponse {
     match state.db.ping().await {
-        Ok(_) => (StatusCode::OK, "ok").into_response(),
+        Ok(_) => respond_with(StatusCode::OK, "ok"),
         Err(err) => {
             error!("healthz failed: {err}");
-            (StatusCode::SERVICE_UNAVAILABLE, "unhealthy").into_response()
+            respond_with(StatusCode::SERVICE_UNAVAILABLE, "unhealthy")
         }
     }
 }
